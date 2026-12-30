@@ -75,7 +75,7 @@ predefinita e non ha effetto sul runtime originale.
 L'opzione sperimentale `CullHiddenSkinned=1` in `[Visibility]` evita di inviare a Remix i personaggi
 distanti che risultano interamente coperti da superfici statiche opache. La mod considera insieme le parti
 dello stesso oggetto e ricontrolla la copertura ad ogni fotogramma. Mantiene i personaggi vicini, quelli
-che escono dall'inquadratura e quelli di cui non conosce tutti i limiti.
+che sono interamente fuori dall'inquadratura e quelli di cui non conosce tutti i limiti.
 
 L'opzione è disattivata di default. Anche un personaggio nascosto può proiettare un'ombra o apparire in
 un riflesso. Per confrontare le due modalità, cambiare solo questa voce, riavviare il gioco e confrontare
@@ -84,6 +84,25 @@ In una scena poco affollata la mod salta il controllo.
 
 Il test geometrico è indipendente dal gioco. Si può compilare dalla radice con
 `cl /nologo /EHsc /std:c++17 tools\test_occlusion.cpp` ed eseguire con `test_occlusion.exe`.
+
+### Ridurre le chiamate al bridge
+
+Le tre opzioni seguenti sono sperimentali e disattivate per impostazione predefinita. Con `StaticMeshes=1`,
+abilitarle una alla volta in `scripts/AC1RTX.ini` e riavviare il gioco.
+
+- In `[Geometry]`, `RetainedPlacements=1` conserva le istanze opache semplici finché restano in scena.
+  Richiede le funzioni opzionali di Remix Plus 1.26. In loro assenza resta attivo il percorso normale.
+- Nella stessa sezione, `BatchSkinned=1` raggruppa le superfici dello stesso personaggio con la stessa
+  modalità di disegno. Mantiene i singoli materiali e rispetta il limite di 256 indici per gruppo.
+  Se `CullHiddenSkinned=1`, può preparare un gruppo nascosto ogni quattro fotogrammi senza disegnarlo.
+- In `[Visibility]`, `ReuseDistantPoses=1` richiede `BatchSkinned=1` e `CullHiddenSkinned=1`.
+  Oltre i 16 metri, confronta lo spostamento dei volumi delle ossa con l'ultima posa inviata.
+  Se lo spostamento resta entro la tolleranza, riutilizza la posa per pochi fotogrammi.
+  Disattivare questa voce se i movimenti in lontananza risultano irregolari.
+
+Per verificare le liste di istanze e i gruppi senza il gioco, compilare `tools/test_retained.cpp` e
+`tools/test_batch.cpp` come il test geometrico, separatamente e con le asserzioni attive.
+Controllare anche in gioco l'ingresso e l'uscita dalla biblioteca, le svolte e le schermate dell'Animus.
 
 ## Tasti in gioco
 

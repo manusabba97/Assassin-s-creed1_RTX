@@ -9,6 +9,7 @@
 #include "pbr.h"
 #include "pbr_edit.h"
 #include "skinned.h"
+#include "skinned_batch.h"
 #include "specular_table.h"
 #include "static_geometry.h"
 #include "foliage_shared.h"
@@ -40,6 +41,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if REMIXAPI_VERSION_MAJOR == 1
+#include "retained.h"
+#endif
 
 namespace ac1rtx::remix {
 
@@ -75,12 +80,26 @@ struct Vec3 {
   float x, y, z;
 };
 
-// Per-frame cost measurement: DrawInstance calls (each one crosses the bridge) and CPU time spent in onPresent.
+// Logical instances (including retained placements) and CPU time spent submitting the scene.
 uint32_t s_frameInstances = 0;
 uint64_t s_materialsCreated = 0;  // CreateMaterial calls (perf log: re-creation churn)
 void drawInstance(const remixapi_InstanceInfo* info) {
   ++s_frameInstances;
   s_api.DrawInstance(info);
+}
+
+#if REMIXAPI_VERSION_MAJOR == 1
+RetainedPlacements s_placements;
+#endif
+
+void drawPlacement(const remixapi_InstanceInfo& info) {
+#if REMIXAPI_VERSION_MAJOR == 1
+  if (s_placements.queue(info)) {
+    ++s_frameInstances;
+    return;
+  }
+#endif
+  drawInstance(&info);
 }
 
 // Neutral grey fallback for surfaces whose material could not be created.
@@ -1079,7 +1098,15 @@ void collectUnusedTextures() {
 
 // Skinned surfaces are keyed by MaterialInstance too (materials.h Update::matInst); static ones use nullptr.
 using SurfaceKey = std::tuple<const void*, uint32_t, const void*>;  // (DX9StaticMesh*, range, skinned matInst)
-std::map<SurfaceKey, materials::SurfaceMaterial> s_surfaceState;
+struct SurfaceStateHash {
+  size_t operator()(const SurfaceKey& key) const noexcept {
+    size_t v = reinterpret_cast<uintptr_t>(std::get<0>(key));
+    v = (v ^ std::get<1>(key)) * 0x9E3779B1u;
+    v = (v ^ reinterpret_cast<uintptr_t>(std::get<2>(key))) * 0x9E3779B1u;
+    return v ^ (v >> 16);
+  }
+};
+std::unordered_map<SurfaceKey, materials::SurfaceMaterial, SurfaceStateHash> s_surfaceState;
 std::unordered_map<uint64_t, remixapi_MaterialHandle> s_surfaceMaterials;  // material hash -> handle
 std::unordered_map<uint64_t, uint8_t> s_surfaceBlend;                      // material hash -> engine blend mode
 std::unordered_map<uint64_t, uint8_t> s_surfaceLayer;                      // material hash -> terrain layer (1/2)
@@ -1804,7 +1831,7 @@ void collisionAdd(const static_geometry::Mesh& mesh);  // vegetation editor grou
 
 void createStaticMesh(const static_geometry::Mesh& mesh) {
   s_meshKeyOf[staticMeshOf(mesh.key)] = mesh.key;
-  collisionAdd(mesh);
+  if (s_settings.cullHiddenSkinned || pbr::enabled()) collisionAdd(mesh);
   std::vector<StaticMeshPart> parts;
   std::vector<StaticMeshPart> groups;
   for (const auto& surface : mesh.surfaces) {
@@ -2001,7 +2028,11 @@ void drawStatic(uint64_t meshKey, const StaticMeshPart& part, const remixapi_Tra
       inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC;
     }
   }
-  drawInstance(&inst);
+  if (part.blend || part.decal || layered || (state && state->water)) {
+    drawInstance(&inst);
+  } else {
+    drawPlacement(inst);
+  }
 }
 // Engine world matrices are row-vector (p' = p * W); remixapi_Transform is a column-vector 3x4.
 remixapi_Transform toRemixTransform(const game::Mat4& w) {
@@ -2014,10 +2045,9 @@ remixapi_Transform toRemixTransform(const game::Mat4& w) {
   return t;
 }
 
-// ---- Skinned characters: one Remix mesh per (engine mesh, range, MaterialInstance) with 4 bones per vertex (the
-// material is bound per mesh surface, and characters sharing a mesh draw it with different MaterialInstances);
-// every frame each colour-pass draw becomes an instance with identity transform (the engine's skinned world is
-// identity) and the engine's final bone matrices chained as remixapi_InstanceInfoBoneTransformsEXT
+// ---- Skinned characters. By default a draw uses one mesh per range and material instance.
+// BatchSkinned combines compatible ranges while keeping four influences per vertex, a material per
+// surface and the same final bone transforms. All placements use the engine's identity world matrix
 // (docs/notes/skinned.md).
 
 // Unique placements per light-channel bit, world (static + masked) and skinned (see worldChannels()).
@@ -2028,40 +2058,57 @@ using GeometryKey = std::tuple<uint64_t, uint32_t, uint8_t>;               // (m
 std::map<GeometryKey, skinned::RangeMesh> s_skinnedGeometry;  // decoded ranges, kept for new matInsts
 std::map<SkinnedKey, remixapi_MeshHandle> s_skinnedMeshes;
 
-remixapi_MeshHandle createSkinnedMesh(const skinned::RangeMesh& range, const void* matInst) {
-  std::vector<remixapi_HardcodedVertex> verts(range.vertices.size());
-  std::vector<float> weights(range.vertices.size() * 4);
-  std::vector<uint32_t> bones(range.vertices.size() * 4);
+// Keep the API buffers alive until CreateMesh has copied every surface.
+struct SkinStorage {
+  std::vector<remixapi_HardcodedVertex> vertices;
+  std::vector<float> weights;
+  std::vector<uint32_t> indices;
+};
+
+bool fillSkinSurface(const skinned::RangeMesh& range, const void* matInst, SkinStorage& storage,
+                     remixapi_MeshInfoSurfaceTriangles& surface, uint32_t offset = 0, uint32_t count = 0) {
+  storage.vertices.resize(range.vertices.size());
+  storage.weights.resize(range.vertices.size() * 4);
+  storage.indices.resize(range.vertices.size() * 4);
   for (size_t v = 0; v < range.vertices.size(); ++v) {
     const auto& src = range.vertices[v];
-    auto& dst = verts[v];
+    auto& dst = storage.vertices[v];
     dst = {};
     std::memcpy(dst.position, src.position, sizeof(dst.position));
     std::memcpy(dst.normal, src.normal, sizeof(dst.normal));
     std::memcpy(dst.texcoord, src.texcoord, sizeof(dst.texcoord));
     dst.color = 0xFFFFFFFF;
     for (int i = 0; i < 4; ++i) {
-      weights[v * 4 + i] = src.weights[i];
-      bones[v * 4 + i] = src.bones[i];
+      auto bone = src.bones[i];
+      if (count && bone >= count) {
+        if (src.weights[i] != 0) return false;
+        bone = 0;  // unused index in a new palette, keep it in range
+      }
+      storage.weights[v * 4 + i] = src.weights[i];
+      storage.indices[v * 4 + i] = offset + bone;
     }
   }
   s_meshKeyOf[staticMeshOf(range.meshKey)] = range.meshKey;
-  remixapi_MeshInfoSurfaceTriangles surface = {};
-  surface.vertices_values = verts.data();
-  surface.vertices_count = verts.size();
+  surface.vertices_values = storage.vertices.data();
+  surface.vertices_count = static_cast<uint32_t>(storage.vertices.size());
   surface.indices_values = range.indices.data();
-  surface.indices_count = range.indices.size();
+  surface.indices_count = static_cast<uint32_t>(range.indices.size());
   surface.skinning_hasvalue = 1;
   surface.skinning_value.bonesPerVertex = 4;
-  surface.skinning_value.blendWeights_values = weights.data();
-  surface.skinning_value.blendWeights_count = static_cast<uint32_t>(weights.size());
-  surface.skinning_value.blendIndices_values = bones.data();
-  surface.skinning_value.blendIndices_count = static_cast<uint32_t>(bones.size());
+  surface.skinning_value.blendWeights_values = storage.weights.data();
+  surface.skinning_value.blendWeights_count = static_cast<uint32_t>(storage.weights.size());
+  surface.skinning_value.blendIndices_values = storage.indices.data();
+  surface.skinning_value.blendIndices_count = static_cast<uint32_t>(storage.indices.size());
   ensureMetresPerUv(staticMeshOf(range.meshKey), range.range, range.vertices, range.indices);
   surface.material = surfaceMaterial(range.meshKey, staticMeshOf(range.meshKey), range.range, matInst, 0, 0, true);
-  if (!surface.material) {
-    surface.material = s_staticMaterial;
-  }
+  if (!surface.material) surface.material = s_staticMaterial;
+  return true;
+}
+
+remixapi_MeshHandle createSkinnedMesh(const skinned::RangeMesh& range, const void* matInst) {
+  SkinStorage storage;
+  remixapi_MeshInfoSurfaceTriangles surface = {};
+  if (!fillSkinSurface(range, matInst, storage, surface)) return nullptr;
   remixapi_MeshInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
   info.hash = (range.meshKey * 0x9E3779B97F4A7C15ull) ^ (uint64_t(range.range) + 1) * 0xBF58476D1CE4E5B9ull ^
@@ -2083,11 +2130,155 @@ remixapi_MeshHandle createSkinnedMesh(const skinned::RangeMesh& range, const voi
 // A missing range or bone palette makes its whole placement ineligible.
 using HiddenPlacements = std::unordered_set<const void*>;
 void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::Draw>& draws,
-                   HiddenPlacements& hidden);
+                   const std::vector<static_geometry::Instance>& instances, HiddenPlacements& hidden);
 
-void submitSkinned(const std::vector<uint64_t>& destroyedMeshes, const camera::Snapshot& snapshot) {
+// Batch only matching placements and winding. The complete ordered key also
+// fixes the bone offsets and material variants for the lifetime of the mesh.
+using BatchKey = std::vector<std::tuple<uint64_t, uint32_t, uint8_t, uintptr_t, uint32_t>>;
+struct ActorMesh {
+  remixapi_MeshHandle handle = nullptr;
+  uint64_t last = 0;
+  std::vector<skinned::BoneBounds> bounds;
+  std::unordered_map<uintptr_t, skinned::Pose<remixapi_Transform>> history;
+};
+std::map<BatchKey, ActorMesh> s_actorMeshes;
+uint64_t s_actorFrame = 0;
+std::unordered_map<const void*, float> s_tolerances;
+
+void retireActorMeshes(const std::vector<uint64_t>& destroyed) {
+  ++s_actorFrame;
+  s_tolerances.clear();
+  if (destroyed.empty() && s_actorFrame % 90) return;
+  for (auto it = s_actorMeshes.begin(); it != s_actorMeshes.end();) {
+    auto& actor = it->second;
+    const auto removed = [&](const auto& part) {
+      return std::find(destroyed.begin(), destroyed.end(), std::get<0>(part)) != destroyed.end();
+    };
+    if (s_actorFrame - actor.last > 540 ||
+        (!destroyed.empty() && std::any_of(it->first.begin(), it->first.end(), removed))) {
+      s_api.DestroyMesh(actor.handle);
+      it = s_actorMeshes.erase(it);
+      continue;
+    }
+    if (s_actorFrame % 90 == 0) {
+      for (auto p = actor.history.begin(); p != actor.history.end();) {
+        if (s_actorFrame - p->second.seen > 2) p = actor.history.erase(p);
+        else ++p;
+      }
+    }
+    ++it;
+  }
+}
+
+bool createActorMesh(const BatchKey& key, ActorMesh& actor) {
+  uint64_t hash = 0xD5A1E50B948B3287ULL;
+  auto mix = [&](uint64_t v) {
+    hash ^= v + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
+    hash *= 0xD6E8FEB86659FD93ULL;
+  };
+  uint32_t offset = 0;
+  bool useBounds = s_settings.reuseDistantPoses && s_settings.cullHiddenSkinned;
+  std::vector<SkinStorage> storage(key.size());
+  std::vector<remixapi_MeshInfoSurfaceTriangles> surfaces(key.size());
+  for (size_t j = 0; j < key.size(); ++j) {
+    const auto [mesh, range, cull, mat, count] = key[j];
+    const auto it = s_skinnedGeometry.find({mesh, range, cull});
+    if (it == s_skinnedGeometry.end() || !count || offset + count > skinned::kPaletteLimit) return false;
+    const auto& geometry = it->second;
+    if (!fillSkinSurface(geometry, reinterpret_cast<const void*>(mat), storage[j], surfaces[j], offset, count))
+      return false;
+    mix(mesh);
+    mix(range);
+    mix(cull);
+    mix(mat);
+    mix(count);
+    if (geometry.bounds.empty()) useBounds = false;
+    if (useBounds) {
+      for (auto box : geometry.bounds) {
+        if (box.bone >= count) return false;
+        box.bone += offset;
+        actor.bounds.push_back(box);
+      }
+    }
+    offset += count;
+  }
+  if (!useBounds) actor.bounds.clear();
+  remixapi_MeshInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+  info.hash = hash ? hash : 1;
+  info.surfaces_values = surfaces.data();
+  info.surfaces_count = static_cast<uint32_t>(surfaces.size());
+  return s_api.CreateMesh(&info, &actor.handle) == REMIXAPI_ERROR_CODE_SUCCESS && actor.handle;
+}
+
+void drawSkin(remixapi_MeshHandle mesh, bool doubleSided, const remixapi_Transform* palette, uint32_t count) {
+  const remixapi_Transform identity = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
+  remixapi_InstanceInfoBoneTransformsEXT bones = {};
+  bones.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT;
+  bones.boneTransforms_values = palette;
+  bones.boneTransforms_count = count;
+  remixapi_InstanceInfo inst = {};
+  inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+  inst.pNext = &bones;
+  inst.mesh = mesh;
+  inst.transform = identity;
+  inst.doubleSided = doubleSided ? 1 : 0;
+  drawInstance(&inst);
+}
+
+bool drawBatch(const skinned::Batch& batch, bool invisible) {
+  // While a crowd is hidden behind a wall, spread the cost of preparing its
+  // meshes over several frames. No instance is drawn until it is visible.
+  static uint64_t lastPreload = 0;
+  static BatchKey key;
+  static std::vector<remixapi_Transform> palette;
+  key.clear();
+  for (const auto* d : batch.parts) {
+    key.emplace_back(d->meshKey, d->range, d->cull, reinterpret_cast<uintptr_t>(d->matInst),
+                     static_cast<uint32_t>(d->bones.size() / 12));
+  }
+  auto it = s_actorMeshes.find(key);
+  if (it == s_actorMeshes.end()) {
+    // Limit memory in a 32-bit process. Failed and unsupported combinations
+    // are not cached, so a not-yet-loaded range can join a later batch.
+    if (s_actorMeshes.size() >= 512) return false;
+    if (invisible) {
+      if (lastPreload == s_actorFrame || s_actorMeshes.size() >= 256) return false;
+      lastPreload = s_actorFrame;
+    }
+    ActorMesh actor;
+    if (!createActorMesh(key, actor)) return false;
+    it = s_actorMeshes.emplace(key, std::move(actor)).first;
+  }
+  auto& actor = it->second;
+  actor.last = s_actorFrame;
+  if (invisible) return true;
+  palette.resize(batch.bones);
+  size_t offset = 0;
+  for (const auto* d : batch.parts) {
+    std::memcpy(&palette[offset], d->bones.data(), d->bones.size() * sizeof(float));
+    offset += d->bones.size() / 12;
+  }
+  const auto* first = batch.parts.front();
+  const auto* pose = palette.data();
+  if (!actor.bounds.empty()) {
+    const auto tolerance = s_tolerances.find(first->placement);
+    if (tolerance != s_tolerances.end()) {
+      const auto id = reinterpret_cast<uintptr_t>(first->placement);
+      if (actor.history.size() < 128 || actor.history.count(id)) {
+        pose = actor.history[id].select(s_actorFrame, id, actor.bounds, palette, tolerance->second);
+      }
+    }
+  }
+  drawSkin(actor.handle, first->cull == 1, pose, batch.bones);
+  return true;
+}
+
+void submitSkinned(const static_geometry::Frame& world, const camera::Snapshot& snapshot) {
+  const auto& destroyedMeshes = world.destroyedMeshes;
   static skinned::Frame frame;
   skinned::takeFrame(frame, destroyedMeshes);
+  if (s_settings.batchSkinned) retireActorMeshes(destroyedMeshes);
   for (int bit = 0; bit < 8; ++bit) {
     s_skinnedPlacements[bit] += frame.channelPlacements[bit];
   }
@@ -2110,39 +2301,35 @@ void submitSkinned(const std::vector<uint64_t>& destroyedMeshes, const camera::S
     s_skinnedGeometry[key] = std::move(range);
   }
   HiddenPlacements hidden;
-  if (s_settings.cullHiddenSkinned) collectHidden(snapshot, frame.draws, hidden);
-  const remixapi_Transform identity = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
-  size_t created = 0;
-  for (const auto& draw : frame.draws) {
-    if (!hidden.empty() && hidden.count(draw.placement)) continue;
+  if (s_settings.cullHiddenSkinned) collectHidden(snapshot, frame.draws, world.instances, hidden);
+  auto single = [&](const skinned::Draw& draw) {
     const SkinnedKey key { draw.meshKey, draw.range, draw.cull, draw.matInst };
     const GeometryKey geometryKey { draw.meshKey, draw.range, draw.cull };
     auto it = s_skinnedMeshes.find(key);
     if (it == s_skinnedMeshes.end()) {
       auto geometry = s_skinnedGeometry.find(geometryKey);
       if (geometry == s_skinnedGeometry.end()) {
-        continue;  // range rejected by the decoder
+        return;  // range rejected by the decoder
       }
       it = s_skinnedMeshes.emplace(key, createSkinnedMesh(geometry->second, draw.matInst)).first;
-      ++created;
     }
     if (!it->second) {
-      continue;
+      return;
     }
     static_assert(sizeof(remixapi_Transform) == 12 * sizeof(float));
-    remixapi_InstanceInfoBoneTransformsEXT bones = {};
-    bones.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT;
-    bones.boneTransforms_values = reinterpret_cast<const remixapi_Transform*>(draw.bones.data());
-    bones.boneTransforms_count = static_cast<uint32_t>(draw.bones.size() / 12);
-    remixapi_InstanceInfo inst = {};
-    inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
-    inst.pNext = &bones;
-    inst.mesh = it->second;
-    inst.transform = identity;
-    inst.doubleSided = draw.cull == 1 ? 1 : 0;  // engine D3DCULL_NONE
-    drawInstance(&inst);
+    drawSkin(it->second, draw.cull == 1, reinterpret_cast<const remixapi_Transform*>(draw.bones.data()),
+             static_cast<uint32_t>(draw.bones.size() / 12));
+  };
+  if (s_settings.batchSkinned) {
+    static skinned::Batcher batcher;
+    batcher.run(frame.draws, hidden, single, drawBatch, s_actorFrame % 4 == 0);
+  } else {
+    for (const auto& draw : frame.draws) {
+      if (hidden.empty() || !hidden.count(draw.placement)) single(draw);
+    }
   }
 }
+
 // ---- Cloth (DX9DynamicSubMeshInstance CPU-vertex path): the vertices change every frame, so each draw becomes a
 // new Remix mesh for this frame; the previous frame's meshes are destroyed first.
 // Clutter (instanced path): the geometry is fixed, so one Remix mesh per (geometry, MaterialInstance, sidedness) is
@@ -2672,23 +2859,42 @@ void collectFrameStatic(const std::vector<static_geometry::Instance>& instances)
 }
 
 void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::Draw>& draws,
-                   HiddenPlacements& hidden) {
+                   const std::vector<static_geometry::Instance>& instances, HiddenPlacements& hidden) {
   // Avoid this pass in sparse scenes. Rebuild from this frame's instances, cells
   // and camera, so neither a camera cut nor a streamed-out mesh leaves stale depth.
   if (draws.size() < 400 || !snapshot.valid) return;
   static occlusion::Occluders buffer;
   if (!buffer.begin(snapshot.view.m, snapshot.projection.m)) return;
-  for (const auto& fs : s_frameStatic) {
+  std::unordered_map<const void*, occlusion::Bounds> placements;
+  for (const auto& draw : draws) {
+    if (!draw.placement) continue;
+    auto& box = placements[draw.placement];
+    if (!box.valid) continue;
+    const auto it = s_skinnedGeometry.find({ draw.meshKey, draw.range, draw.cull });
+    if (it == s_skinnedGeometry.end() || it->second.bounds.empty()) {
+      box.valid = false;
+      continue;
+    }
+    for (const auto& b : it->second.bounds) {
+      if (b.bone >= draw.bones.size() / 12) {
+        box.valid = false;
+        break;
+      }
+      box.include(b.center, b.halfSize, draw.bones.data() + b.bone * 12);
+    }
+  }
+  for (const auto& item : placements) buffer.markActor(item.second);
+  for (const auto& fs : instances) {
     const auto it = s_collision.find(fs.meshKey);
     if (it == s_collision.end()) continue;
     const auto& mesh = it->second;
-    const auto transform = buffer.localToView(fs.m);
+    const auto transform = buffer.localToView(toRemixTransform(fs.world).matrix);
     if (buffer.outside(transform, mesh.lo, mesh.hi)) continue;
     const auto* key = staticMeshOf(fs.meshKey);
     for (const auto& surface : mesh.surfaces) {
       if (surface.occluders.empty()) continue;
-      if (surface.cell != static_geometry::Surface::kNoCell && !fs.cells.empty() &&
-          (surface.cell >= fs.cells.size() || !fs.cells[surface.cell])) continue;
+      if (surface.cell != static_geometry::Surface::kNoCell && !fs.cellVisible.empty() &&
+          (surface.cell >= fs.cellVisible.size() || !fs.cellVisible[surface.cell])) continue;
       const auto state = s_surfaceState.find({ key, surface.range, nullptr });
       if (state == s_surfaceState.end()) continue;
       const auto& mat = state->second;
@@ -2709,26 +2915,24 @@ void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::
     }
   }
 
-  std::unordered_map<const void*, occlusion::Bounds> placements;
-  for (const auto& draw : draws) {
-    if (!draw.placement) continue;
-    auto& box = placements[draw.placement];
-    if (!box.valid) continue;
-    const auto it = s_skinnedGeometry.find({ draw.meshKey, draw.range, draw.cull });
-    if (it == s_skinnedGeometry.end() || it->second.bounds.empty()) {
-      box.valid = false;
+  // AC1's world coordinates are metres. Scale a small pose tolerance by
+  // depth at a 4K reference resolution, retaining full updates up close.
+  const float focal = std::max(1920.f * snapshot.projection.m[0], 1080.f * snapshot.projection.m[5]);
+  for (const auto& [placement, box] : placements) {
+    if (buffer.covered(box)) {
+      hidden.insert(placement);
       continue;
     }
-    for (const auto& b : it->second.bounds) {
-      if (b.bone >= draw.bones.size() / 12) {
-        box.valid = false;
-        break;
-      }
-      box.include(b.center, b.halfSize, draw.bones.data() + b.bone * 12);
+    if (!s_settings.reuseDistantPoses || !s_settings.batchSkinned || !box.valid || box.lo[0] > box.hi[0]) continue;
+    const auto* view = snapshot.view.m;
+    const float sign = snapshot.projection.m[11];
+    float nearZ = view[14] * sign;
+    for (int i = 0; i < 3; ++i) {
+      const float dz = view[i * 4 + 2] * sign;
+      nearZ += std::min(dz * box.lo[i], dz * box.hi[i]);
     }
-  }
-  for (const auto& item : placements) {
-    if (buffer.covered(item.second)) hidden.insert(item.first);
+    if (nearZ >= 16 && nearZ < 200 && focal > 1)
+      s_tolerances.emplace(placement, nearZ * 0.96f / (focal + 1920.f));
   }
 }
 
@@ -3308,7 +3512,7 @@ void submitDynamic() {
             static_assert(sizeof(inst.transform) == sizeof(t.m));
             std::memcpy(&inst.transform, t.m, sizeof(inst.transform));
             inst.doubleSided = draw.doubleSided ? 1 : 0;
-            drawInstance(&inst);
+            drawPlacement(inst);
           }
           clutterInstances += draw.instances.size();
         }
@@ -3366,7 +3570,7 @@ void submitDynamic() {
         inst.mesh = handle;
         std::memcpy(&inst.transform, t.m, sizeof(inst.transform));
         inst.doubleSided = draw.doubleSided ? 1 : 0;
-        drawInstance(&inst);
+        drawPlacement(inst);
       }
       clutterInstances += draw.instances.size();
       continue;
@@ -3590,17 +3794,22 @@ void submitStaticGeometry(const camera::Snapshot& snapshot) {
   for (const auto& mesh : frame.newMeshes) {
     createStaticMesh(mesh);
   }
-  collectFrameStatic(frame.instances);
-  foliageTick();
-  submitSkinned(frame.destroyedMeshes, snapshot);
+  // The foliage editor alone needs the inverse transforms, plant
+  // anchors and copied cell masks. Occlusion reads the live frame directly.
+  if (pbr::enabled()) {
+    collectFrameStatic(frame.instances);
+    foliageTick();
+  }
+  submitSkinned(frame, snapshot);
   submitDynamic();
+  std::vector<remixapi_MeshHandle> expired;
   for (uint64_t key : frame.destroyedMeshes) {
     forgetMeshMaterials(key);
     collisionRemove(key);
     auto it = s_staticMeshes.find(key);
     if (it != s_staticMeshes.end()) {
       for (const auto& part : it->second) {
-        s_api.DestroyMesh(part.handle);
+        expired.push_back(part.handle);
       }
       s_staticMeshes.erase(it);
     }
@@ -3620,6 +3829,13 @@ void submitStaticGeometry(const camera::Snapshot& snapshot) {
       drawStatic(instance.meshKey, part, transform);
     }
   }
+#if REMIXAPI_VERSION_MAJOR == 1
+  if (!s_placements.finish(s_api.DrawInstance)) {
+    log::line("retained placement call failed, using per-frame draws");
+  }
+#endif
+  // The bridge requires removing placements before releasing their mesh.
+  for (auto handle : expired) s_api.DestroyMesh(handle);
 }
 
 // Measurement aid: F9 cycles Remix's debug view (debug_view_indices.h): shading normal (16, normal maps applied),
@@ -3917,6 +4133,19 @@ void ensureInitialized() {
   }
   if (s_settings.staticMeshes) {
     createStaticMaterial();
+    if (s_settings.batchSkinned) {
+      log::line("skinned batches enabled, distant pose reuse %s",
+                s_settings.reuseDistantPoses && s_settings.cullHiddenSkinned ? "enabled" : "disabled");
+    }
+#if REMIXAPI_VERSION_MAJOR == 1
+    const bool retained = s_settings.retainedPlacements && s_placements.attach(
+      remixExport<PFN_remixapi_CreateRetainedInstances>("remixapi_CreateRetainedInstances"),
+      remixExport<PFN_remixapi_DestroyRetainedInstances>("remixapi_DestroyRetainedInstances"),
+      remixExport<PFN_remixapi_DrawRetainedInstances>("remixapi_DrawRetainedInstances"));
+    if (s_settings.retainedPlacements) {
+      log::line("retained opaque placements: %s", retained ? "enabled" : "unavailable");
+    }
+#endif
   }
   s_initialized = true;
 }

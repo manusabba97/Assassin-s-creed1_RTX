@@ -4,6 +4,9 @@ namespace ac1rtx::remix {
 
 struct Settings {
   bool staticMeshes = false;   // submit DX9StaticMesh geometry through the API
+  bool retainedPlacements = false;
+  bool batchSkinned = false;
+  bool reuseDistantPoses = false;
   bool cullHiddenSkinned = false;
   bool originalLoadingScreens = false;
   bool lights = false;         // engine lights -> Remix lights, engine sun -> Numos sun angles
