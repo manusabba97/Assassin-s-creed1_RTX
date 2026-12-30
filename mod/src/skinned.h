@@ -53,7 +53,8 @@ struct Frame {
 // Hooks the bone-palette builder FUN_00AE11A0.
 bool install();
 
-Frame takeFrame();
+// Exchange the retired frame for all draws captured since the last call.
+void takeFrame(Frame& out, const std::vector<uint64_t>& destroyed);
 
 // True if a skinned palette was ever built for this render object (the Submit `placement`, = render item +0).
 bool isSkinnedPlacement(const void* placement);

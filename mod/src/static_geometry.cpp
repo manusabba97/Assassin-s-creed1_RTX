@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory_resource>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,7 +39,9 @@ struct DeclInfo {
 std::unordered_map<const void*, DeclInfo> s_declValid;       // IDirect3DVertexDeclaration9* -> decoder layout
 uint32_t s_generation = 0;
 Frame s_frame;
-std::unordered_set<uint64_t> s_frameInstances;
+// All accesses run under s_mutex. Keep hash nodes between frames.
+std::pmr::unsynchronized_pool_resource s_instancePool;
+std::pmr::unordered_set<uint64_t> s_frameInstances{ &s_instancePool };
 
 // D3DRS_CULLMODE the engine applies to a primitive range in the main pass, or kNotDrawn when no draw entry
 // references the range (or its material is flagged never-drawn), or kNoDepthWrite when the engine draws it
@@ -566,7 +569,7 @@ bool install() {
                        reinterpret_cast<void*>(&destructorHook), &s_originalDestructor);
 }
 
-Frame takeFrame() {
+void takeFrame(Frame& out) {
   std::lock_guard lock { s_mutex };
   // Drop instances of sky meshes recorded by other passes before the sky pass identified them.
   std::unordered_set<uint64_t> skyKeys;
@@ -582,10 +585,12 @@ Frame takeFrame() {
                               [&](const Instance& i) { return skyKeys.count(i.meshKey) != 0; }),
                inst.end());
   }
-  Frame out = std::move(s_frame);
-  s_frame = {};
+  std::swap(out, s_frame);
+  s_frame.newMeshes.clear();
+  s_frame.instances.clear();
+  s_frame.destroyedMeshes.clear();
+  std::fill_n(s_frame.channelPlacements, 8, 0u);
   s_frameInstances.clear();
-  return out;
 }
 
 uint8_t engineCull(const uint8_t* entry) {

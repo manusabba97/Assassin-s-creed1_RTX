@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <iterator>
@@ -35,8 +36,20 @@ using EndDrawFn = void(__thiscall*)(void* matInst, uint32_t record, void* device
 EndDrawFn s_originalEndDraw = nullptr;
 
 std::mutex s_mutex;
-using SurfaceKey = std::tuple<const void*, uint32_t, const void*>;  // (DX9StaticMesh*, range, skinned matInst)
-std::map<SurfaceKey, SurfaceMaterial> s_current;
+// Group the range/material pairs by mesh so retiring a mesh remains local.
+using SurfaceKey = std::pair<uint32_t, const void*>;
+struct SurfaceHash {
+  size_t operator()(const SurfaceKey& key) const noexcept {
+    const auto value = reinterpret_cast<uintptr_t>(key.second) ^ (key.first * 0x9E3779B1u);
+    return value ^ (value >> 16);
+  }
+};
+// Only skip the D3D9 descriptor call while an owned reference keeps this exact texture alive.
+struct RecordedSurface : SurfaceMaterial {
+  bool ordinaryAlbedo = false;
+};
+using Surfaces = std::unordered_map<SurfaceKey, RecordedSurface, SurfaceHash>;
+std::unordered_map<const void*, Surfaces> s_current;
 std::vector<Update> s_updates;
 
 struct Sampler {
@@ -47,12 +60,21 @@ struct ShaderSamplers {
   int albedo = -1;
   int normal = -1;
 };
-std::unordered_map<IDirect3DPixelShader9*, ShaderSamplers> s_shaderSamplers;  // registers, -1 if none
-std::unordered_map<IDirect3DPixelShader9*, const specular_table::Entry*> s_shaderSpecular;  // nullptr: not in census
-std::unordered_map<IDirect3DPixelShader9*, uint64_t> s_shaderHash;                          // FNV-1a 64 of bytecode
+struct ShaderInfo {
+  ShaderSamplers samplers;
+  const specular_table::Entry* spec = nullptr;
+  uint64_t hash = 0;
+};
+std::unordered_map<IDirect3DPixelShader9*, ShaderInfo> s_shaders;
 std::wstring s_shaderDumpDir;
 // MaterialInstances whose colour-pass draw binds a render-target colour texture (Animus menu band, 19:33 log).
 std::mutex s_rtMutex;
+// The render-target set is append-only. A clear bucket rules out the mesh
+// without taking the lock. A collision still goes through the exact lookup.
+std::atomic<bool> s_targetBuckets[1024] = {};
+size_t targetBucket(const void* mesh) {
+  return (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mesh) >> 3) * 0x9E3779B1u) >> 22;
+}
 std::unordered_set<const void*> s_rtMatInsts;
 std::set<std::pair<const void*, uint32_t>> s_rtSurfaces;  // their (DX9StaticMesh*, range)
 std::map<std::pair<const void*, uint32_t>, std::array<float, 6>> s_waterPanner;  // (mesh, range) -> Panner01 rows
@@ -105,10 +127,6 @@ std::string lower(std::string s) {
 // The material graphs name the colour sampler "diffusemap_N", "Diffuse_N" or "BaseTexture_N" (read from the
 // colour-pass pixel shaders' CTAB); normal and specular maps use other names.
 ShaderSamplers shaderSamplers(IDirect3DPixelShader9* shader) {
-  auto it = s_shaderSamplers.find(shader);
-  if (it != s_shaderSamplers.end()) {
-    return it->second;
-  }
   ShaderSamplers regs;
   const auto samplers = readSamplers(shader);
   std::string names;
@@ -124,7 +142,6 @@ ShaderSamplers shaderSamplers(IDirect3DPixelShader9* shader) {
     }
   }
   log::line("pixel shader %p samplers: %s-> albedo %d normal %d", shader, names.c_str(), regs.albedo, regs.normal);
-  s_shaderSamplers.emplace(shader, regs);
   return regs;
 }
 
@@ -150,14 +167,9 @@ void dumpShader(Shader* shader, uint64_t hash, const wchar_t* prefix = L"ps") {
 }
 
 // Specular role of a pixel shader: FNV-1a 64 of its bytecode looked up in the census table (specular_table.h).
-const specular_table::Entry* shaderSpecular(IDirect3DPixelShader9* shader) {
-  auto it = s_shaderSpecular.find(shader);
-  if (it != s_shaderSpecular.end()) {
-    return it->second;
-  }
+const specular_table::Entry* shaderSpecular(IDirect3DPixelShader9* shader, uint64_t& hash) {
   const specular_table::Entry* found = nullptr;
   UINT size = 0;
-  uint64_t hash = 0;
   if (SUCCEEDED(shader->GetFunction(nullptr, &size)) && size > 0) {
     std::vector<uint8_t> code(size);
     if (SUCCEEDED(shader->GetFunction(code.data(), &size))) {
@@ -165,7 +177,6 @@ const specular_table::Entry* shaderSpecular(IDirect3DPixelShader9* shader) {
       for (uint8_t b : code) {
         hash = (hash ^ b) * 0x100000001B3ull;
       }
-      s_shaderHash[shader] = hash;
       for (const auto& e : specular_table::kEntries) {
         if (e.bytecodeHash == hash) {
           found = &e;
@@ -180,7 +191,6 @@ const specular_table::Entry* shaderSpecular(IDirect3DPixelShader9* shader) {
   if (!found && hash) {
     dumpShader(shader, hash);
   }
-  s_shaderSpecular.emplace(shader, found);
   return found;
 }
 
@@ -244,7 +254,7 @@ void record(void* matInst, void* device, void* item) {
     }
   }
 
-  SurfaceMaterial m;
+  RecordedSurface m;
   const void* material = game::field<const void*>(matInst, game::kMaterialInstanceMaterial);
   if (material) {
     const uint32_t flags = game::field<uint32_t>(material, game::kMaterialFlags);
@@ -254,21 +264,20 @@ void record(void* matInst, void* device, void* item) {
   }
   auto* shader = game::field<IDirect3DPixelShader9*>(device, game::kDevicePixelShaderCache);
   std::lock_guard lock { s_mutex };
-  const ShaderSamplers regs = shader ? shaderSamplers(shader) : ShaderSamplers {};
+  const auto [shaderIt, first] = s_shaders.try_emplace(shader);
+  auto& info = shaderIt->second;
+  if (first && shader) {
+    info.samplers = shaderSamplers(shader);
+    info.spec = shaderSpecular(shader, info.hash);
+  }
+  const auto& regs = info.samplers;
   m.albedo = boundTexture(device, regs.albedo);
   m.normal = boundTexture(device, regs.normal);
-  // Draws whose colour texture is a render target (Animus menu band: another view's output, which the CPU upload
-  // cannot read): rasterized over the ray-traced image instead (hud.cpp).
-  if (m.albedo) {
-    D3DSURFACE_DESC desc = {};
-    if (SUCCEEDED(m.albedo->GetLevelDesc(0, &desc)) && (desc.Usage & D3DUSAGE_RENDERTARGET)) {
-      std::lock_guard rt { s_rtMutex };
-      s_rtMatInsts.insert(matInst);
-      s_rtSurfaces.insert({ staticMesh, range });
-    }
-  }
-  const specular_table::Entry* spec = shader ? shaderSpecular(shader) : nullptr;
-  const uint64_t shaderHash = shader ? s_shaderHash[shader] : 0;
+  // Keep the original sampler for target detection even if a skin shader
+  // below selects a different texture as the material albedo.
+  auto* const initialAlbedo = m.albedo;
+  const auto* spec = info.spec;
+  const uint64_t shaderHash = info.hash;
   m.shaderHash = shaderHash;
   m.hiddenEffect = shader && std::find(std::begin(game::kHiddenEffectPs), std::end(game::kHiddenEffectPs), shaderHash) !=
                                  std::end(game::kHiddenEffectPs);
@@ -425,12 +434,32 @@ void record(void* matInst, void* device, void* item) {
     }
   }
 
-  const SurfaceKey key { staticMesh, range, skinnedMatInst };
-  auto it = s_current.find(key);
+  const SurfaceKey key { range, skinnedMatInst };
+  auto& state = s_current[staticMesh];
+  auto it = state.find(key);
+  // Draws whose colour texture is a render target (Animus menu band: another view's output, which the CPU upload
+  // cannot read): rasterized over the ray-traced image instead (hud.cpp).
+  if (initialAlbedo) {
+    if (it != state.end() && it->second.ordinaryAlbedo && it->second.albedo == initialAlbedo) {
+      m.ordinaryAlbedo = m.albedo == initialAlbedo;
+    } else {
+      D3DSURFACE_DESC desc = {};
+      if (SUCCEEDED(initialAlbedo->GetLevelDesc(0, &desc))) {
+        if (desc.Usage & D3DUSAGE_RENDERTARGET) {
+          std::lock_guard rt { s_rtMutex };
+          s_rtMatInsts.insert(matInst);
+          s_rtSurfaces.insert({ staticMesh, range });
+          s_targetBuckets[targetBucket(staticMesh)].store(true, std::memory_order_release);
+        } else {
+          m.ordinaryAlbedo = m.albedo == initialAlbedo;
+        }
+      }
+    }
+  }
   // Measured: the colour pass draws some surfaces twice per frame with the same albedo, once with a normal-mapped
   // PS (diffusemap_1 + normalmap_0) and once with a diffuse-only PS (diffusemap_0). Keep the richer state instead of
   // letting the second draw drop the normal map (which re-created the Remix material twice per frame).
-  if (it != s_current.end() && it->second.albedo == m.albedo && !m.normal && it->second.normal) {
+  if (it != state.end() && it->second.albedo == m.albedo && !m.normal && it->second.normal) {
     m.normal = it->second.normal;
     m.specMode = it->second.specMode;  // the richer (normal-mapped) draw also carries the specular term
     m.specTexture = it->second.specTexture;
@@ -453,9 +482,9 @@ void record(void* matInst, void* device, void* item) {
   // The first Phong reading of a surface is kept while its albedo is unchanged. Also (still 20k skinned specMode
   // changes): mode 0 (PS outside the table, e.g. the hair PS) alternating with mode 1 (rim PS, no
   // Phong): neither carries a Phong term, so the recorded one is kept. Only a Phong reading replaces a non-Phong one.
-  const bool recordedPhong = it != s_current.end() && it->second.specMode > kNoneMode;
+  const bool recordedPhong = it != state.end() && it->second.specMode > kNoneMode;
   const bool newPhong = m.specMode > kNoneMode;
-  if (it != s_current.end() && !m.water && it->second.albedo == m.albedo && !(newPhong && !recordedPhong) &&
+  if (it != state.end() && !m.water && it->second.albedo == m.albedo && !(newPhong && !recordedPhong) &&
       (m.specMode != it->second.specMode || m.specTexture != it->second.specTexture ||
        m.specParam != it->second.specParam || m.specChannel != it->second.specChannel)) {
     m.specMode = it->second.specMode;
@@ -466,16 +495,16 @@ void record(void* matInst, void* device, void* item) {
   // Same for the skin composite: other PS drawing the same surface (rim-light passes) bind the same base texture
   // but carry no skin mask/tint, so the skin data read from the skin PS is kept.
   // Same for glass (26k glass changes in the Animus room): the glass surface is also drawn by a non-glass PS.
-  if (it != s_current.end() && !m.glass && it->second.glass && it->second.albedo == m.albedo) {
+  if (it != state.end() && !m.glass && it->second.glass && it->second.albedo == m.albedo) {
     m.glass = true;
   }
-  if (it != s_current.end() && !m.blendTinted && it->second.blendTinted && it->second.albedo == m.albedo) {
+  if (it != state.end() && !m.blendTinted && it->second.blendTinted && it->second.albedo == m.albedo) {
     m.blendTinted = true;
     m.blendVertexColor = it->second.blendVertexColor;
     std::memcpy(m.blendColor, it->second.blendColor, sizeof(m.blendColor));
     m.blendAlpha = it->second.blendAlpha;
   }
-  if (it != s_current.end() && !m.skin && it->second.skin && it->second.albedo == m.albedo) {
+  if (it != state.end() && !m.skin && it->second.skin && it->second.albedo == m.albedo) {
     m.skin = true;
     m.skinMask = it->second.skinMask;
     m.skinModulate = it->second.skinModulate;
@@ -483,15 +512,15 @@ void record(void* matInst, void* device, void* item) {
     std::memcpy(m.skinBias, it->second.skinBias, sizeof(m.skinBias));
     m.normal = m.normal ? m.normal : it->second.normal;
   }
-  if (it != s_current.end() && it->second == m) {
+  if (it != state.end() && it->second == m) {
     return;
   }
   addRefTextures(m);  // keep the pointers valid while a Remix material may still upload them
-  if (it != s_current.end()) {
+  if (it != state.end()) {
     releaseTextures(it->second);
     it->second = m;
   } else {
-    s_current.emplace(key, m);
+    state.emplace(key, m);
   }
   addRefTextures(m);  // references owned by the queued update
   s_updates.push_back({ staticMesh, range, skinnedMatInst, m });
@@ -544,8 +573,8 @@ uint32_t heldReferences(IDirect3DTexture9* tex) {
              (m.layerNormal[0] == tex ? 1 : 0) + (m.layerNormal[1] == tex ? 1 : 0) + (m.skinMask == tex ? 1 : 0) +
              (m.skinModulate == tex ? 1 : 0);
   };
-  for (const auto& [key, m] : s_current) {
-    countIn(m);
+  for (const auto& mesh : s_current) {
+    for (const auto& surface : mesh.second) countIn(surface.second);
   }
   for (const auto& u : s_updates) {
     countIn(u.material);
@@ -559,6 +588,7 @@ bool drawsRenderTarget(const void* matInst) {
 }
 
 bool isRenderTargetSurface(const void* staticMesh, uint32_t range) {
+  if (!s_targetBuckets[targetBucket(staticMesh)].load(std::memory_order_acquire)) return false;
   std::lock_guard rt { s_rtMutex };
   return s_rtSurfaces.count({ staticMesh, range }) != 0;
 }
@@ -583,10 +613,10 @@ void forgetMesh(const void* staticMesh) {
        w != s_waterPanner.end() && w->first.first == staticMesh;) {
     w = s_waterPanner.erase(w);
   }
-  auto it = s_current.lower_bound({ staticMesh, 0u, nullptr });
-  while (it != s_current.end() && std::get<0>(it->first) == staticMesh) {
-    releaseTextures(it->second);
-    it = s_current.erase(it);
+  auto it = s_current.find(staticMesh);
+  if (it != s_current.end()) {
+    for (const auto& surface : it->second) releaseTextures(surface.second);
+    s_current.erase(it);
   }
 }
 

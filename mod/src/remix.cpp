@@ -1683,7 +1683,7 @@ void pollPbrEdits() {
     }
     t.pending = true;
     const pbr::Edit previous = t.edit;
-    std::thread([content, stamp, previous, bake] {
+    std::thread([content = content, stamp, previous, bake] {
       PbrEditResult r;
       r.content = content;
       r.stamp = stamp;
@@ -2086,7 +2086,8 @@ void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::
                    HiddenPlacements& hidden);
 
 void submitSkinned(const std::vector<uint64_t>& destroyedMeshes, const camera::Snapshot& snapshot) {
-  skinned::Frame frame = skinned::takeFrame();
+  static skinned::Frame frame;
+  skinned::takeFrame(frame, destroyedMeshes);
   for (int bit = 0; bit < 8; ++bit) {
     s_skinnedPlacements[bit] += frame.channelPlacements[bit];
   }
@@ -3574,7 +3575,8 @@ void submitLights() {
 }
 
 void submitStaticGeometry(const camera::Snapshot& snapshot) {
-  static_geometry::Frame frame = static_geometry::takeFrame();
+  static static_geometry::Frame frame;
+  static_geometry::takeFrame(frame);
   for (int bit = 0; bit < 8; ++bit) {
     s_worldPlacements[bit] += frame.channelPlacements[bit];
   }
