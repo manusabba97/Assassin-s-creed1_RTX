@@ -3731,10 +3731,60 @@ void REMIXAPI_CALL onPresent() {
 } // namespace
 
 #if REMIXAPI_VERSION_MAJOR == 1
+// The standard x86 bridge exports config layers by name, outside the interface table.
+template<typename Fn>
+static Fn remixExport(const char* name) {
+  HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+  FARPROC entry = d3d9 ? GetProcAddress(d3d9, name) : nullptr;
+  Fn fn = nullptr;
+  static_assert(sizeof(entry) == sizeof(fn));
+  std::memcpy(&fn, &entry, sizeof(fn));
+  return fn;
+}
+
+void beginPostProcess(bool loadingScreen) {
+  if (!s_initialized || !s_settings.originalLoadingScreens) return;
+
+  // Only touch the layer at transitions, on the render thread. A temporary override lets
+  // Remix restore its previous setting even if tracing was off before entering the Animus.
+  static bool wasLoading = false;
+  static uint64_t layer = 0;
+  if (loadingScreen == wasLoading) return;
+  wasLoading = loadingScreen;
+
+  static const auto createLayer = remixExport<PFN_remixapi_CreateConfigLayer>("remixapi_CreateConfigLayer");
+  static const auto destroyLayer = remixExport<PFN_remixapi_DestroyConfigLayer>("remixapi_DestroyConfigLayer");
+  if (!createLayer || !destroyLayer) return;
+  if (loadingScreen && !layer) {
+    const remixapi_ConfigLayerValue option = { "rtx.enableRaytracing", "False" };
+    remixapi_ConfigLayerInfoEXT info = {};
+    info.sType = REMIXAPI_STRUCT_TYPE_CONFIG_LAYER_INFO_EXT;
+    info.values_values = &option;
+    info.values_count = 1;
+    info.layerName = "AC1 Animus";
+    info.priority = 100;
+    info.initialStrength = 1.0f;
+    info.initialThreshold = 0.5f;
+    uint64_t handle = 0;
+    const auto result = createLayer(&info, &handle);
+    if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
+      layer = handle;
+    } else {
+      log::line("Animus: could not add loading screen layer (%d)", static_cast<int>(result));
+    }
+  } else if (!loadingScreen && layer) {
+    const auto result = destroyLayer(layer);
+    if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
+      layer = 0;
+    } else {
+      log::line("Animus: could not remove loading screen layer (%d)", static_cast<int>(result));
+    }
+  }
+}
+
 // The standard x86 bridge forwards SetupCamera but does not have the AC1 fork's explicit
 // injection and secondary-view switches. Leave the offscreen views and post-process chain
 // alone. Submit the scene at the start of the Animus band or the HUD instead.
-void beginPostProcess() {}
 void onViewSetup(bool) {}
 
 void markInjection(bool) {
@@ -3778,7 +3828,7 @@ void markInjection(bool skipDraw) {
   }
 }
 
-void beginPostProcess() {
+void beginPostProcess(bool /*loadingScreen*/) {
   static bool s_wasDown = false;
   const bool down = (GetAsyncKeyState('I') & 0x8000) != 0;
   if (down && !s_wasDown) {

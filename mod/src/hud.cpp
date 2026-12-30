@@ -61,7 +61,7 @@ constexpr uintptr_t kPostProcessChainReturn = 0x00AC02E6;
 
 using PostProcessChainFn = uint32_t(__thiscall*)(void* self, void* a1, void* a2, void* a3, uint32_t a4);
 PostProcessChainFn s_originalChain = nullptr;
-void (*s_onPostProcessBegin)() = nullptr;
+void (*s_onPostProcessBegin)(bool) = nullptr;
 
 // Diagnostic: the chain runs optional effects in this order, each gated by the enabled() virtual (vtable +0x30) of
 // an object at settings + offset, settings = [[self + 0x10] + 0x1D0] (decompiled FUN_00AAF540). Logs the enabled set
@@ -70,14 +70,15 @@ constexpr uint32_t kEffectOffsets[] = { 0x450, 0x24, 0x44, 0x3F0, 0x140, 0x16C, 
                                         0x308, 0x35C, 0x250, 0x2AC, 0x3C8, 0x458, 0x474, 0x3B0, 0x3BC };
 using EnabledFn = char(__thiscall*)(void* effect);
 
-void logEnabledEffects(void* self) {
+bool logEnabledEffects(void* self) {
   const auto* renderer = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(self) + 0x10);
   auto* settings = renderer ? *reinterpret_cast<uint8_t* const*>(renderer + 0x1D0) : nullptr;
   if (!settings) {
-    return;
+    return false;
   }
   static uint32_t s_lastMask = 0xFFFFFFFF;
   static bool s_loggedTargets = false;
+  bool loadingScreen = false;
   uint32_t mask = 0;
   for (size_t i = 0; i < std::size(kEffectOffsets); ++i) {
     void* effect = settings + kEffectOffsets[i];
@@ -87,7 +88,11 @@ void logEnabledEffects(void* self) {
       log::line("pp effect +0x%03X: vtable %08X enabled() %08X", kEffectOffsets[i],
                 static_cast<unsigned>(reinterpret_cast<uintptr_t>(vtable)), static_cast<unsigned>(vtable[0x30 / 4]));
     }
-    mask |= enabled(effect) ? (1u << i) : 0u;
+    if (enabled(effect)) {
+      mask |= (1u << i);
+      // The Animus loading pass is distinct from the ordinary menu and overlay.
+      if (kEffectOffsets[i] == 0x3BC) loadingScreen = true;
+    }
   }
   s_loggedTargets = true;
   if (mask != s_lastMask) {
@@ -101,14 +106,12 @@ void logEnabledEffects(void* self) {
     }
     log::line("pp effects enabled: %s", text);
   }
+  return loadingScreen;
 }
 
 uint32_t __fastcall postProcessChainHook(void* self, void* /*edx*/, void* a1, void* a2, void* a3, uint32_t a4) {
   if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == kPostProcessChainReturn) {
-    logEnabledEffects(self);
-  }
-  if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == kPostProcessChainReturn) {
-    s_onPostProcessBegin();
+    s_onPostProcessBegin(logEnabledEffects(self));
   }
   return s_originalChain(self, a1, a2, a3, a4);
 }
@@ -167,7 +170,7 @@ bool disableGameBloom() {
   return true;
 }
 
-bool install(void (*onOverlayBegin)(), void (*onOverlayEnd)(), void (*onPostProcessBegin)(),
+bool install(void (*onOverlayBegin)(), void (*onOverlayEnd)(), void (*onPostProcessBegin)(bool),
              void (*onRenderTargetDraw)()) {
   disableGameBloom();
   s_onRenderTargetDraw = onRenderTargetDraw;

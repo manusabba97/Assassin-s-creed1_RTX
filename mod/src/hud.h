@@ -8,10 +8,11 @@ namespace ac1rtx::hud {
 //
 // Also hooks the view's post-process chain (FUN_00AAF540 called from 0xAC02E1): `onPostProcessBegin` runs right
 // before its first draw, the copy of the scene into the colour-grading LUT's input (see hud.cpp).
+// The argument indicates whether the Animus loading effect is enabled.
 // `onOverlayEnd` runs after the dispatcher returns: the game frame's last render-thread step before Present.
 // `onRenderTargetDraw` runs right before the colour-pass draw of a surface textured with a render target (another
 // view's output, e.g. the Animus menu band), which is rasterized over the ray-traced image.
-bool install(void (*onOverlayBegin)(), void (*onOverlayEnd)(), void (*onPostProcessBegin)(),
+bool install(void (*onOverlayBegin)(), void (*onOverlayEnd)(), void (*onPostProcessBegin)(bool),
              void (*onRenderTargetDraw)());
 
 } // namespace ac1rtx::hud

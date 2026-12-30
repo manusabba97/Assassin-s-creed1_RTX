@@ -64,6 +64,12 @@ mod\build.bat
 Su questo bridge la mod usa un triangolo fuori schermo per far partire Remix prima dell'interfaccia.
 Il tasto I per la LUT e le funzioni specifiche del fork `ac1-rtx` richiedono il runtime originale.
 
+Se durante i caricamenti il cielo di Remix copre lo sfondo dell’Animus, si può provare
+`OriginalLoadingScreens=1` in `[HUD]` con `Enable=1`. Su Remix Plus la mod disattiva il ray tracing
+con un livello di configurazione temporaneo e lo rimuove al termine del caricamento. Il primo
+passaggio può richiedere la compilazione di altri shader. L’opzione è disattivata per impostazione
+predefinita e non ha effetto sul runtime originale.
+
 ### Ridurre il lavoro sui personaggi nascosti
 
 L'opzione sperimentale `CullHiddenSkinned=1` in `[Visibility]` evita di inviare a Remix i personaggi

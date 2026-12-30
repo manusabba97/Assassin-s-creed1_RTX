@@ -5,6 +5,7 @@ namespace ac1rtx::remix {
 struct Settings {
   bool staticMeshes = false;   // submit DX9StaticMesh geometry through the API
   bool cullHiddenSkinned = false;
+  bool originalLoadingScreens = false;
   bool lights = false;         // engine lights -> Remix lights, engine sun -> Numos sun angles
   // Calibration, not engine data: the engine has no light size, and its colours light gamma-space albedo.
   float lightSphereRadius = 0.1f;  // metres, radius of the Remix sphere light for omni/spot lights
@@ -23,7 +24,8 @@ void beginOverlay();
 
 // Engine post-process chain is about to copy its scene into the colour-grading LUT input: with the game post-process
 // on (key I) the frame is injected there instead, so the game's LUT applies to the ray-traced image.
-void beginPostProcess();
+// On Remix Plus the loading flag can temporarily restore the original Animus backgrounds.
+void beginPostProcess(bool loadingScreen);
 
 // Engine overlay dispatcher returned: end of the game frame (resets the per-frame injection state).
 void endOverlay();
