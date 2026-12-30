@@ -40,6 +40,30 @@ Il runtime si installa con `tools\deploy_remix.ps1 -Target "<cartella del gioco>
 Copiare `config\rtx.conf` nella cartella del gioco e `mod\AC1RTX.ini` in `<gioco>\scripts\`, poi correggere nel file
 ini i percorsi (`Folder` della sezione `[PBR]`, `ScreenshotDir`, `ShaderDumpDir`).
 
+### Alternativa sperimentale con Remix Plus
+
+Per provare il gioco con il bridge x86 di [Remix Plus](https://github.com/RemixPlus/remix-plus)
+si può compilare la mod con gli header dello stesso commit del runtime. La prova a Masyaf ha usato
+`aedf244c83591584de6b690da08ad55373b1c732` (API 1.26), MinHook 1.3.4 e l'eseguibile DX9 di Steam
+(MD5 `8e72c3333743780e43bc2c34bbf625f9`) sotto Proton. I due bridge hanno interfacce diverse.
+Ricompilare la mod quando si cambia runtime e tenere insieme client e server della stessa build.
+
+```bat
+set "REMIX_INC=C:\src\remix-plus\public\include"
+set "MINHOOK=C:\src\minhook"
+mod\build.bat
+```
+
+1. Installare il pacchetto Remix Plus per giochi a 32 bit accanto all'eseguibile DX9.
+   Impostare `exposeRemixApi = True` in `.trex\bridge.conf`.
+2. Copiare l'ASI appena compilato e l'ini in `scripts\`. Correggere i percorsi come sopra.
+   Per provare senza materiali esterni impostare `Enable=0`, `Dump=0` ed `ExportVegetation=0` in `[PBR]`.
+3. Copiare `config\rtx.conf` nella cartella del gioco. Mantenere `rtx.useVertexCapture = False`
+   e `[HUD] Enable=1`. Controllare il menu dell'Animus, la mappa e i comandi in gioco.
+
+Su questo bridge la mod usa un triangolo fuori schermo per far partire Remix prima dell'interfaccia.
+Il tasto I per la LUT e le funzioni specifiche del fork `ac1-rtx` richiedono il runtime originale.
+
 ## Tasti in gioco
 
 | Tasto | Funzione |

@@ -16,6 +16,10 @@
 
 #include <remixapi/bridge_remix_api.h>
 
+#if REMIXAPI_VERSION_MAJOR == 1 && REMIXAPI_VERSION_MINOR < 26
+#error Build against the AC1 fork or Remix Plus API 1.26 or newer with x86 camera support
+#endif
+
 #include <algorithm>
 #include <cstdarg>
 #include <random>
@@ -122,8 +126,14 @@ bool isBlockCompressed(D3DFORMAT f) {
 // Remix format for a D3D9 format, plus how its pixels are copied (see d3d9_format.cpp swizzles in dxvk-remix).
 bool remixFormatFor(D3DFORMAT f, remixapi_Format& out) {
   switch (f) {
+#if REMIXAPI_VERSION_MAJOR == 1
+    // See the VkFormat override in ensureTexture. The public format enum lacks BC1 with alpha and BC2.
+    case D3DFMT_DXT1: out = REMIXAPI_FORMAT_BC1_RGB_UNORM; return true;
+    case D3DFMT_DXT3: out = REMIXAPI_FORMAT_BC3_UNORM; return true;
+#else
     case D3DFMT_DXT1: out = REMIXAPI_FORMAT_BC1_RGBA_UNORM; return true;
     case D3DFMT_DXT3: out = REMIXAPI_FORMAT_BC2_UNORM; return true;
+#endif
     case D3DFMT_DXT5: out = REMIXAPI_FORMAT_BC3_UNORM; return true;
     case D3DFMT_A8R8G8B8:
     case D3DFMT_X8R8G8B8:
@@ -178,6 +188,18 @@ std::wstring texturePath(uint64_t hash) {
   return buf;
 }
 
+#if REMIXAPI_VERSION_MAJOR == 1
+// The public format enum omits BC1 with alpha and BC2. Its BC3 and BC5 numbers are
+// *not* VkFormat values. Only use the HostImportEXT override for the missing formats.
+void setDxtFormat(remixapi_TextureInfo& info, remixapi_TextureInfoHostImportEXT& ext, D3DFORMAT format) {
+  if (format == D3DFMT_DXT1 || format == D3DFMT_DXT3) {
+    ext.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO_HOST_IMPORT_EXT;
+    ext.vkFormat = format == D3DFMT_DXT1 ? 133u : 135u;  // BC1_RGBA_UNORM_BLOCK / BC2_UNORM_BLOCK
+    info.pNext = &ext;
+  }
+}
+#endif
+
 // Uploads `tex` on first use; returns its hash (0 if it cannot be converted).
 uint64_t ensureTexture(IDirect3DTexture9* tex) {
   auto it = s_textures.find(tex);
@@ -211,6 +233,10 @@ uint64_t ensureTexture(IDirect3DTexture9* tex) {
       info.height = desc.Height;
       info.depth = 1;
       info.mipLevels = levels;
+#if REMIXAPI_VERSION_MAJOR == 1
+      remixapi_TextureInfoHostImportEXT hostImport = {};
+      setDxtFormat(info, hostImport, desc.Format);
+#endif
       info.format = format;
       info.data = data.data();
       info.dataSize = data.size();
@@ -681,6 +707,13 @@ uint64_t uploadPackedPbr(const pbr::Packed& p) {
   info.depth = 1;
   info.mipLevels = p.levels;
   info.format = static_cast<remixapi_Format>(p.format);
+#if REMIXAPI_VERSION_MAJOR == 1
+  remixapi_TextureInfoHostImportEXT hostImport = {};
+  if (p.format == 133u) {  // FMT_BC1_RGBA in tools/pbr_pack.py
+    info.format = REMIXAPI_FORMAT_BC1_RGB_UNORM;
+    setDxtFormat(info, hostImport, D3DFMT_DXT1);
+  }
+#endif
   info.data = p.data.data();
   info.dataSize = p.data.size();
   remixapi_TextureHandle handle = nullptr;
@@ -3522,7 +3555,9 @@ void pollDebugViewKey() {
 double s_submitMs = 0.0;  // accumulated for the perf log
 std::atomic<bool> s_frameSubmitted { false };  // this game frame was submitted (reset by endOverlay)
 std::atomic<uint32_t> s_overlayEnds { 0 };      // overlay passes completed (onPresent fallback)
+#if REMIXAPI_VERSION_MAJOR == 0
 bool s_loggedInjectionMarker = false;
+#endif
 
 void submitFrame() {
   LARGE_INTEGER start, end, freq;
@@ -3610,6 +3645,42 @@ void REMIXAPI_CALL onPresent() {
 
 } // namespace
 
+#if REMIXAPI_VERSION_MAJOR == 1
+// The standard x86 bridge forwards SetupCamera but does not have the AC1 fork's explicit
+// injection and secondary-view switches. Leave the offscreen views and post-process chain
+// alone. Submit the scene at the start of the Animus band or the HUD instead.
+void beginPostProcess() {}
+void onViewSetup(bool) {}
+
+void markInjection(bool) {
+  // A texture in this cache holds a device reference. Acquire ours only while drawing.
+  if (s_textures.empty() || !s_textures.begin()->first) {
+    return;
+  }
+  IDirect3DDevice9* device = nullptr;
+  if (FAILED(s_textures.begin()->first->GetDevice(&device)) || !device) {
+    return;
+  }
+  IDirect3DStateBlock9* saved = nullptr;
+  if (SUCCEEDED(device->CreateStateBlock(D3DSBT_ALL, &saved)) && saved) {
+    // With preTransformedVerticesIsUI enabled, Remix injects before this screen-space
+    // triangle. It is fully clipped. The next draw still belongs to the game.
+    struct Vertex { float x, y, z, rhw; DWORD color; };
+    static constexpr Vertex marker[] = { { -8, -8, 0, 1, 0 }, { -7, -8, 0, 1, 0 }, { -8, -7, 0, 1, 0 } };
+    device->SetVertexShader(nullptr);
+    device->SetPixelShader(nullptr);
+    device->SetTexture(0, nullptr);
+    device->SetStreamSourceFreq(0, 1);
+    device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, marker, sizeof(Vertex));
+    saved->Apply();
+    saved->Release();
+  }
+  device->Release();
+}
+#else
 // Game post-process (colour-grading LUT) over the ray-traced image, toggled with I (hud.cpp kPostProcessChain).
 bool s_gamePostProcess = true;
 
@@ -3646,6 +3717,7 @@ void onViewSetup(bool secondaryView) {
   }
   s_api.RasterizeOffscreenDraws(secondaryView);
 }
+#endif
 
 void beginRenderTargetDraw() {
   // Only when the target's producer view ran this frame: in the Animus lab (no menu) the band surface is still drawn
@@ -3692,6 +3764,14 @@ void ensureInitialized() {
     s_failed = true;
     return;
   }
+#if REMIXAPI_VERSION_MAJOR == 1
+  if (!s_api.SetupCamera || !s_api.SetConfigVariable) {
+    log::line("The x86 bridge must provide SetupCamera and SetConfigVariable");
+    s_failed = true;
+    return;
+  }
+  s_api.SetConfigVariable("rtx.preTransformedVerticesIsUI", "True");
+#endif
   const remixapi_ErrorCode callbacks = remixapi::bridge_setRemixApiCallbacks(nullptr, nullptr, &onPresent);
   log::line("bridge_setRemixApiCallbacks -> %d", callbacks);
   if (callbacks != REMIXAPI_ERROR_CODE_SUCCESS) {
