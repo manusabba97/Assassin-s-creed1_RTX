@@ -1,4 +1,5 @@
 ﻿#include "skinned.h"
+#include <cstring>
 
 #include "game.h"
 #include "hook.h"
@@ -7,8 +8,10 @@
 
 #include <d3d9.h>
 
+#include <algorithm>
 #include <mutex>
-#include <set>
+#include <memory_resource>
+#include <array>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,13 +26,28 @@ PaletteFn s_originalPalette = nullptr;
 
 std::mutex s_mutex;
 Frame s_frame;
-std::set<std::tuple<uint64_t, uint32_t, uint8_t>> s_decoded;  // (mesh key, range, cull) already sent or rejected
+size_t s_used = 0;
+// A range occupies seven bits and the three drawn face modes fit in a byte.
+// Retire this table with the mesh generation, including rejected ranges.
+std::unordered_map<uint64_t, std::array<uint8_t, 128>> s_decoded;
 std::unordered_map<const void*, bool> s_declValid;   // IDirect3DVertexDeclaration9* -> matches decoder
 // (instance, placement, range, matInst): one draw per entry. The engine draws some ranges twice in the colour pass
 // with different entries: CULL_CW with the outer material and CULL_CCW with the inner one (dx9 trace frame 0, e.g.
 // seq 17584/17596: same 184 vertices / 242 triangles, different PS, VS and s0/s1 textures).
-std::set<std::tuple<const void*, const void*, uint32_t, const void*>> s_frameDraws;
-std::unordered_set<const void*> s_framePlacements;                        // placements counted this frame
+using DrawKey = std::tuple<const void*, const void*, uint32_t, const void*>;
+struct DrawHash {
+  size_t operator()(const DrawKey& k) const noexcept {
+    size_t v = reinterpret_cast<uintptr_t>(std::get<0>(k));
+    v = (v ^ reinterpret_cast<uintptr_t>(std::get<1>(k))) * 0x9E3779B1u;
+    v = (v ^ std::get<2>(k)) * 0x9E3779B1u;
+    v = (v ^ reinterpret_cast<uintptr_t>(std::get<3>(k))) * 0x9E3779B1u;
+    return v ^ (v >> 16);
+  }
+};
+// All accesses share s_mutex. Reuse the hash nodes as the frame is cleared.
+std::pmr::unsynchronized_pool_resource s_nodes;
+std::pmr::unordered_set<DrawKey, DrawHash> s_frameDraws{ &s_nodes };
+std::pmr::unordered_set<const void*> s_framePlacements{ &s_nodes };                        // placements counted this frame
 // Every placement (render object) a skinned palette was ever built for: anticull keeps the engine LOD for them.
 std::mutex s_knownMutex;
 std::unordered_set<const void*> s_knownPlacements;
@@ -166,9 +184,13 @@ bool decodeRange(const void* staticMesh, uint32_t range, uint8_t cull, RangeMesh
 
 void __fastcall paletteHook(void* entry, void* /*edx*/, void* ctx, void* placement, void* palettes) {
   s_originalPalette(entry, ctx, placement, palettes);
-  if (placement) {
+  // Placements are remembered for the session. A palette is supplied per
+  // surface, so multiple consecutive calls usually belong to the same actor.
+  static thread_local const void* lastKnown = nullptr;
+  if (placement && placement != lastKnown) {
     std::lock_guard known { s_knownMutex };
     s_knownPlacements.insert(placement);
+    lastKnown = placement;
   }
   if (!entry || !ctx || !palettes) {
     return;
@@ -192,11 +214,11 @@ void __fastcall paletteHook(void* entry, void* /*edx*/, void* ctx, void* placeme
 
   std::lock_guard lock { s_mutex };
   const void* matInst = t_current.matInst;
-  if (!s_frameDraws.emplace(instance, placement, range, matInst).second) {
+  if (!s_frameDraws.insert({ instance, placement, range, matInst }).second) {
     return;  // the same entry drawn again this frame with the same pose (second colour pass)
   }
   const uint8_t cull = static_geometry::engineCull(e);
-  if (cull == 0 || cull == 4) {
+  if (cull == 0 || cull >= 4) {
     return;
   }
   if (placement && s_framePlacements.insert(placement).second) {
@@ -207,7 +229,10 @@ void __fastcall paletteHook(void* entry, void* /*edx*/, void* ctx, void* placeme
     }
   }
   const uint64_t meshKey = static_geometry::trackMesh(staticMesh);
-  if (s_decoded.emplace(meshKey, range, cull).second) {
+  auto& decoded = s_decoded[meshKey][range];
+  const auto flag = static_cast<uint8_t>(1u << cull);
+  if (!(decoded & flag)) {
+    decoded |= flag;
     auto* decl = game::field<IDirect3DVertexDeclaration9*>(instance, game::kMeshInstanceVertexDecl);
     auto declIt = decl ? s_declValid.find(decl) : s_declValid.end();
     if (decl && declIt == s_declValid.end()) {
@@ -221,44 +246,77 @@ void __fastcall paletteHook(void* entry, void* /*edx*/, void* ctx, void* placeme
       s_frame.newRanges.push_back(std::move(mesh));
     }
   }
-  Draw draw;
+  if (s_used == s_frame.draws.size()) s_frame.draws.emplace_back();
+  auto& draw = s_frame.draws[s_used++];
+  draw.placement = placement;
   draw.meshKey = meshKey;
   draw.range = range;
   draw.matInst = matInst;
   draw.cull = cull;
   draw.bones.resize(boneCount * 12);
   for (uint32_t i = 0; i < boneCount; ++i) {
-    for (int k = 0; k < 3; ++k) {
-      const auto* reg = reinterpret_cast<const float*>(static_cast<const uint8_t*>(device) + game::kDeviceBoneShadow +
-                                                       i * 64 + k * 16);
-      for (int c = 0; c < 4; ++c) {
-        draw.bones[i * 12 + k * 4 + c] = reg[c];
-      }
-    }
+    const auto* reg = static_cast<const uint8_t*>(device) + game::kDeviceBoneShadow + i * 64;
+    std::memcpy(draw.bones.data() + i * 12, reg, 12 * sizeof(float));
   }
-  s_frame.draws.push_back(std::move(draw));
 }
 
 } // namespace
+
+// Every vertex has nonnegative, normalised blend weights. The box enclosing the
+// transformed bounds of all influencing bones also encloses every blended vertex.
+void computeBounds(RangeMesh& mesh) {
+  struct Extent {
+    float lo[3] = { 1e30f, 1e30f, 1e30f };
+    float hi[3] = { -1e30f, -1e30f, -1e30f };
+  };
+  Extent slots[256];  // BLENDINDICES are four bytes
+  for (const auto& v : mesh.vertices) {
+    for (int i = 0; i < 4; ++i) {
+      if (v.weights[i] <= 0) continue;
+      auto& slot = slots[v.bones[i]];
+      for (int c = 0; c < 3; ++c) {
+        slot.lo[c] = std::min(slot.lo[c], v.position[c]);
+        slot.hi[c] = std::max(slot.hi[c], v.position[c]);
+      }
+    }
+  }
+  for (uint32_t bone = 0; bone < 256; ++bone) {
+    const auto& slot = slots[bone];
+    if (slot.lo[0] > slot.hi[0]) continue;
+    BoneBounds bounds;
+    bounds.bone = bone;
+    for (int c = 0; c < 3; ++c) {
+      bounds.center[c] = (slot.lo[c] + slot.hi[c]) * 0.5f;
+      bounds.halfSize[c] = (slot.hi[c] - slot.lo[c]) * 0.5f;
+    }
+    mesh.bounds.push_back(bounds);
+  }
+}
 
 bool install() {
   return hook::install("SkinnedMesh_BuildPalette", game::kSkinnedPalette, game::kSkinnedPalettePrologue,
                        reinterpret_cast<void*>(&paletteHook), &s_originalPalette);
 }
 
-Frame takeFrame() {
+void takeFrame(Frame& out, const std::vector<uint64_t>& destroyed) {
   std::lock_guard lock { s_mutex };
-  Frame out = std::move(s_frame);
-  s_frame = {};
+  for (const auto key : destroyed) s_decoded.erase(key);
+  // Return only entries written in this frame, including when a camera cut
+  // leaves no skinned draws. The producer receives the retired frame's
+  // vectors and can refill each bone palette without an allocation.
+  s_frame.draws.resize(s_used);
+  std::swap(out, s_frame);
+  s_used = 0;
+  s_frame.newRanges.clear();
+  std::fill_n(s_frame.channelPlacements, 8, 0u);
   s_frameDraws.clear();
   s_framePlacements.clear();
-  return out;
 }
 
 void setLastDrawKey(const void* matInst, const void* materialKey) {
   std::lock_guard lock { s_mutex };
-  if (!s_frame.draws.empty() && s_frame.draws.back().matInst == matInst) {
-    s_frame.draws.back().matInst = materialKey;
+  if (s_used != 0 && s_frame.draws[s_used - 1].matInst == matInst) {
+    s_frame.draws[s_used - 1].matInst = materialKey;
   }
 }
 

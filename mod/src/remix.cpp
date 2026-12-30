@@ -5,9 +5,11 @@
 #include "lights.h"
 #include "log.h"
 #include "materials.h"
+#include "occlusion.h"
 #include "pbr.h"
 #include "pbr_edit.h"
 #include "skinned.h"
+#include "skinned_batch.h"
 #include "specular_table.h"
 #include "static_geometry.h"
 #include "foliage_shared.h"
@@ -15,6 +17,10 @@
 #include <d3d9.h>
 
 #include <remixapi/bridge_remix_api.h>
+
+#if REMIXAPI_VERSION_MAJOR == 1 && REMIXAPI_VERSION_MINOR < 26
+#error Build against the AC1 fork or Remix Plus API 1.26 or newer with x86 camera support
+#endif
 
 #include <algorithm>
 #include <cstdarg>
@@ -35,6 +41,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if REMIXAPI_VERSION_MAJOR == 1
+#include "retained.h"
+#endif
 
 namespace ac1rtx::remix {
 
@@ -70,12 +80,26 @@ struct Vec3 {
   float x, y, z;
 };
 
-// Per-frame cost measurement: DrawInstance calls (each one crosses the bridge) and CPU time spent in onPresent.
+// Logical instances (including retained placements) and CPU time spent submitting the scene.
 uint32_t s_frameInstances = 0;
 uint64_t s_materialsCreated = 0;  // CreateMaterial calls (perf log: re-creation churn)
 void drawInstance(const remixapi_InstanceInfo* info) {
   ++s_frameInstances;
   s_api.DrawInstance(info);
+}
+
+#if REMIXAPI_VERSION_MAJOR == 1
+RetainedPlacements s_placements;
+#endif
+
+void drawPlacement(const remixapi_InstanceInfo& info) {
+#if REMIXAPI_VERSION_MAJOR == 1
+  if (s_placements.queue(info)) {
+    ++s_frameInstances;
+    return;
+  }
+#endif
+  drawInstance(&info);
 }
 
 // Neutral grey fallback for surfaces whose material could not be created.
@@ -122,8 +146,14 @@ bool isBlockCompressed(D3DFORMAT f) {
 // Remix format for a D3D9 format, plus how its pixels are copied (see d3d9_format.cpp swizzles in dxvk-remix).
 bool remixFormatFor(D3DFORMAT f, remixapi_Format& out) {
   switch (f) {
+#if REMIXAPI_VERSION_MAJOR == 1
+    // See the VkFormat override in ensureTexture. The public format enum lacks BC1 with alpha and BC2.
+    case D3DFMT_DXT1: out = REMIXAPI_FORMAT_BC1_RGB_UNORM; return true;
+    case D3DFMT_DXT3: out = REMIXAPI_FORMAT_BC3_UNORM; return true;
+#else
     case D3DFMT_DXT1: out = REMIXAPI_FORMAT_BC1_RGBA_UNORM; return true;
     case D3DFMT_DXT3: out = REMIXAPI_FORMAT_BC2_UNORM; return true;
+#endif
     case D3DFMT_DXT5: out = REMIXAPI_FORMAT_BC3_UNORM; return true;
     case D3DFMT_A8R8G8B8:
     case D3DFMT_X8R8G8B8:
@@ -178,6 +208,18 @@ std::wstring texturePath(uint64_t hash) {
   return buf;
 }
 
+#if REMIXAPI_VERSION_MAJOR == 1
+// The public format enum omits BC1 with alpha and BC2. Its BC3 and BC5 numbers are
+// *not* VkFormat values. Only use the HostImportEXT override for the missing formats.
+void setDxtFormat(remixapi_TextureInfo& info, remixapi_TextureInfoHostImportEXT& ext, D3DFORMAT format) {
+  if (format == D3DFMT_DXT1 || format == D3DFMT_DXT3) {
+    ext.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO_HOST_IMPORT_EXT;
+    ext.vkFormat = format == D3DFMT_DXT1 ? 133u : 135u;  // BC1_RGBA_UNORM_BLOCK / BC2_UNORM_BLOCK
+    info.pNext = &ext;
+  }
+}
+#endif
+
 // Uploads `tex` on first use; returns its hash (0 if it cannot be converted).
 uint64_t ensureTexture(IDirect3DTexture9* tex) {
   auto it = s_textures.find(tex);
@@ -211,6 +253,10 @@ uint64_t ensureTexture(IDirect3DTexture9* tex) {
       info.height = desc.Height;
       info.depth = 1;
       info.mipLevels = levels;
+#if REMIXAPI_VERSION_MAJOR == 1
+      remixapi_TextureInfoHostImportEXT hostImport = {};
+      setDxtFormat(info, hostImport, desc.Format);
+#endif
       info.format = format;
       info.data = data.data();
       info.dataSize = data.size();
@@ -681,6 +727,13 @@ uint64_t uploadPackedPbr(const pbr::Packed& p) {
   info.depth = 1;
   info.mipLevels = p.levels;
   info.format = static_cast<remixapi_Format>(p.format);
+#if REMIXAPI_VERSION_MAJOR == 1
+  remixapi_TextureInfoHostImportEXT hostImport = {};
+  if (p.format == 133u) {  // FMT_BC1_RGBA in tools/pbr_pack.py
+    info.format = REMIXAPI_FORMAT_BC1_RGB_UNORM;
+    setDxtFormat(info, hostImport, D3DFMT_DXT1);
+  }
+#endif
   info.data = p.data.data();
   info.dataSize = p.data.size();
   remixapi_TextureHandle handle = nullptr;
@@ -1045,7 +1098,15 @@ void collectUnusedTextures() {
 
 // Skinned surfaces are keyed by MaterialInstance too (materials.h Update::matInst); static ones use nullptr.
 using SurfaceKey = std::tuple<const void*, uint32_t, const void*>;  // (DX9StaticMesh*, range, skinned matInst)
-std::map<SurfaceKey, materials::SurfaceMaterial> s_surfaceState;
+struct SurfaceStateHash {
+  size_t operator()(const SurfaceKey& key) const noexcept {
+    size_t v = reinterpret_cast<uintptr_t>(std::get<0>(key));
+    v = (v ^ std::get<1>(key)) * 0x9E3779B1u;
+    v = (v ^ reinterpret_cast<uintptr_t>(std::get<2>(key))) * 0x9E3779B1u;
+    return v ^ (v >> 16);
+  }
+};
+std::unordered_map<SurfaceKey, materials::SurfaceMaterial, SurfaceStateHash> s_surfaceState;
 std::unordered_map<uint64_t, remixapi_MaterialHandle> s_surfaceMaterials;  // material hash -> handle
 std::unordered_map<uint64_t, uint8_t> s_surfaceBlend;                      // material hash -> engine blend mode
 std::unordered_map<uint64_t, uint8_t> s_surfaceLayer;                      // material hash -> terrain layer (1/2)
@@ -1649,7 +1710,7 @@ void pollPbrEdits() {
     }
     t.pending = true;
     const pbr::Edit previous = t.edit;
-    std::thread([content, stamp, previous, bake] {
+    std::thread([content = content, stamp, previous, bake] {
       PbrEditResult r;
       r.content = content;
       r.stamp = stamp;
@@ -1770,7 +1831,7 @@ void collisionAdd(const static_geometry::Mesh& mesh);  // vegetation editor grou
 
 void createStaticMesh(const static_geometry::Mesh& mesh) {
   s_meshKeyOf[staticMeshOf(mesh.key)] = mesh.key;
-  collisionAdd(mesh);
+  if (s_settings.cullHiddenSkinned || pbr::enabled()) collisionAdd(mesh);
   std::vector<StaticMeshPart> parts;
   std::vector<StaticMeshPart> groups;
   for (const auto& surface : mesh.surfaces) {
@@ -1967,7 +2028,11 @@ void drawStatic(uint64_t meshKey, const StaticMeshPart& part, const remixapi_Tra
       inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC;
     }
   }
-  drawInstance(&inst);
+  if (part.blend || part.decal || layered || (state && state->water)) {
+    drawInstance(&inst);
+  } else {
+    drawPlacement(inst);
+  }
 }
 // Engine world matrices are row-vector (p' = p * W); remixapi_Transform is a column-vector 3x4.
 remixapi_Transform toRemixTransform(const game::Mat4& w) {
@@ -1980,10 +2045,9 @@ remixapi_Transform toRemixTransform(const game::Mat4& w) {
   return t;
 }
 
-// ---- Skinned characters: one Remix mesh per (engine mesh, range, MaterialInstance) with 4 bones per vertex (the
-// material is bound per mesh surface, and characters sharing a mesh draw it with different MaterialInstances);
-// every frame each colour-pass draw becomes an instance with identity transform (the engine's skinned world is
-// identity) and the engine's final bone matrices chained as remixapi_InstanceInfoBoneTransformsEXT
+// ---- Skinned characters. By default a draw uses one mesh per range and material instance.
+// BatchSkinned combines compatible ranges while keeping four influences per vertex, a material per
+// surface and the same final bone transforms. All placements use the engine's identity world matrix
 // (docs/notes/skinned.md).
 
 // Unique placements per light-channel bit, world (static + masked) and skinned (see worldChannels()).
@@ -1994,40 +2058,57 @@ using GeometryKey = std::tuple<uint64_t, uint32_t, uint8_t>;               // (m
 std::map<GeometryKey, skinned::RangeMesh> s_skinnedGeometry;  // decoded ranges, kept for new matInsts
 std::map<SkinnedKey, remixapi_MeshHandle> s_skinnedMeshes;
 
-remixapi_MeshHandle createSkinnedMesh(const skinned::RangeMesh& range, const void* matInst) {
-  std::vector<remixapi_HardcodedVertex> verts(range.vertices.size());
-  std::vector<float> weights(range.vertices.size() * 4);
-  std::vector<uint32_t> bones(range.vertices.size() * 4);
+// Keep the API buffers alive until CreateMesh has copied every surface.
+struct SkinStorage {
+  std::vector<remixapi_HardcodedVertex> vertices;
+  std::vector<float> weights;
+  std::vector<uint32_t> indices;
+};
+
+bool fillSkinSurface(const skinned::RangeMesh& range, const void* matInst, SkinStorage& storage,
+                     remixapi_MeshInfoSurfaceTriangles& surface, uint32_t offset = 0, uint32_t count = 0) {
+  storage.vertices.resize(range.vertices.size());
+  storage.weights.resize(range.vertices.size() * 4);
+  storage.indices.resize(range.vertices.size() * 4);
   for (size_t v = 0; v < range.vertices.size(); ++v) {
     const auto& src = range.vertices[v];
-    auto& dst = verts[v];
+    auto& dst = storage.vertices[v];
     dst = {};
     std::memcpy(dst.position, src.position, sizeof(dst.position));
     std::memcpy(dst.normal, src.normal, sizeof(dst.normal));
     std::memcpy(dst.texcoord, src.texcoord, sizeof(dst.texcoord));
     dst.color = 0xFFFFFFFF;
     for (int i = 0; i < 4; ++i) {
-      weights[v * 4 + i] = src.weights[i];
-      bones[v * 4 + i] = src.bones[i];
+      auto bone = src.bones[i];
+      if (count && bone >= count) {
+        if (src.weights[i] != 0) return false;
+        bone = 0;  // unused index in a new palette, keep it in range
+      }
+      storage.weights[v * 4 + i] = src.weights[i];
+      storage.indices[v * 4 + i] = offset + bone;
     }
   }
   s_meshKeyOf[staticMeshOf(range.meshKey)] = range.meshKey;
-  remixapi_MeshInfoSurfaceTriangles surface = {};
-  surface.vertices_values = verts.data();
-  surface.vertices_count = verts.size();
+  surface.vertices_values = storage.vertices.data();
+  surface.vertices_count = static_cast<uint32_t>(storage.vertices.size());
   surface.indices_values = range.indices.data();
-  surface.indices_count = range.indices.size();
+  surface.indices_count = static_cast<uint32_t>(range.indices.size());
   surface.skinning_hasvalue = 1;
   surface.skinning_value.bonesPerVertex = 4;
-  surface.skinning_value.blendWeights_values = weights.data();
-  surface.skinning_value.blendWeights_count = static_cast<uint32_t>(weights.size());
-  surface.skinning_value.blendIndices_values = bones.data();
-  surface.skinning_value.blendIndices_count = static_cast<uint32_t>(bones.size());
+  surface.skinning_value.blendWeights_values = storage.weights.data();
+  surface.skinning_value.blendWeights_count = static_cast<uint32_t>(storage.weights.size());
+  surface.skinning_value.blendIndices_values = storage.indices.data();
+  surface.skinning_value.blendIndices_count = static_cast<uint32_t>(storage.indices.size());
   ensureMetresPerUv(staticMeshOf(range.meshKey), range.range, range.vertices, range.indices);
   surface.material = surfaceMaterial(range.meshKey, staticMeshOf(range.meshKey), range.range, matInst, 0, 0, true);
-  if (!surface.material) {
-    surface.material = s_staticMaterial;
-  }
+  if (!surface.material) surface.material = s_staticMaterial;
+  return true;
+}
+
+remixapi_MeshHandle createSkinnedMesh(const skinned::RangeMesh& range, const void* matInst) {
+  SkinStorage storage;
+  remixapi_MeshInfoSurfaceTriangles surface = {};
+  if (!fillSkinSurface(range, matInst, storage, surface)) return nullptr;
   remixapi_MeshInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
   info.hash = (range.meshKey * 0x9E3779B97F4A7C15ull) ^ (uint64_t(range.range) + 1) * 0xBF58476D1CE4E5B9ull ^
@@ -2045,8 +2126,159 @@ remixapi_MeshHandle createSkinnedMesh(const skinned::RangeMesh& range, const voi
   return handle;
 }
 
-void submitSkinned(const std::vector<uint64_t>& destroyedMeshes) {
-  skinned::Frame frame = skinned::takeFrame();
+// The per-frame set includes only complete placements from this camera.
+// A missing range or bone palette makes its whole placement ineligible.
+using HiddenPlacements = std::unordered_set<const void*>;
+void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::Draw>& draws,
+                   const std::vector<static_geometry::Instance>& instances, HiddenPlacements& hidden);
+
+// Batch only matching placements and winding. The complete ordered key also
+// fixes the bone offsets and material variants for the lifetime of the mesh.
+using BatchKey = std::vector<std::tuple<uint64_t, uint32_t, uint8_t, uintptr_t, uint32_t>>;
+struct ActorMesh {
+  remixapi_MeshHandle handle = nullptr;
+  uint64_t last = 0;
+  std::vector<skinned::BoneBounds> bounds;
+  std::unordered_map<uintptr_t, skinned::Pose<remixapi_Transform>> history;
+};
+std::map<BatchKey, ActorMesh> s_actorMeshes;
+uint64_t s_actorFrame = 0;
+std::unordered_map<const void*, float> s_tolerances;
+
+void retireActorMeshes(const std::vector<uint64_t>& destroyed) {
+  ++s_actorFrame;
+  s_tolerances.clear();
+  if (destroyed.empty() && s_actorFrame % 90) return;
+  for (auto it = s_actorMeshes.begin(); it != s_actorMeshes.end();) {
+    auto& actor = it->second;
+    const auto removed = [&](const auto& part) {
+      return std::find(destroyed.begin(), destroyed.end(), std::get<0>(part)) != destroyed.end();
+    };
+    if (s_actorFrame - actor.last > 540 ||
+        (!destroyed.empty() && std::any_of(it->first.begin(), it->first.end(), removed))) {
+      s_api.DestroyMesh(actor.handle);
+      it = s_actorMeshes.erase(it);
+      continue;
+    }
+    if (s_actorFrame % 90 == 0) {
+      for (auto p = actor.history.begin(); p != actor.history.end();) {
+        if (s_actorFrame - p->second.seen > 2) p = actor.history.erase(p);
+        else ++p;
+      }
+    }
+    ++it;
+  }
+}
+
+bool createActorMesh(const BatchKey& key, ActorMesh& actor) {
+  uint64_t hash = 0xD5A1E50B948B3287ULL;
+  auto mix = [&](uint64_t v) {
+    hash ^= v + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
+    hash *= 0xD6E8FEB86659FD93ULL;
+  };
+  uint32_t offset = 0;
+  bool useBounds = s_settings.reuseDistantPoses && s_settings.cullHiddenSkinned;
+  std::vector<SkinStorage> storage(key.size());
+  std::vector<remixapi_MeshInfoSurfaceTriangles> surfaces(key.size());
+  for (size_t j = 0; j < key.size(); ++j) {
+    const auto [mesh, range, cull, mat, count] = key[j];
+    const auto it = s_skinnedGeometry.find({mesh, range, cull});
+    if (it == s_skinnedGeometry.end() || !count || offset + count > skinned::kPaletteLimit) return false;
+    const auto& geometry = it->second;
+    if (!fillSkinSurface(geometry, reinterpret_cast<const void*>(mat), storage[j], surfaces[j], offset, count))
+      return false;
+    mix(mesh);
+    mix(range);
+    mix(cull);
+    mix(mat);
+    mix(count);
+    if (geometry.bounds.empty()) useBounds = false;
+    if (useBounds) {
+      for (auto box : geometry.bounds) {
+        if (box.bone >= count) return false;
+        box.bone += offset;
+        actor.bounds.push_back(box);
+      }
+    }
+    offset += count;
+  }
+  if (!useBounds) actor.bounds.clear();
+  remixapi_MeshInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+  info.hash = hash ? hash : 1;
+  info.surfaces_values = surfaces.data();
+  info.surfaces_count = static_cast<uint32_t>(surfaces.size());
+  return s_api.CreateMesh(&info, &actor.handle) == REMIXAPI_ERROR_CODE_SUCCESS && actor.handle;
+}
+
+void drawSkin(remixapi_MeshHandle mesh, bool doubleSided, const remixapi_Transform* palette, uint32_t count) {
+  const remixapi_Transform identity = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
+  remixapi_InstanceInfoBoneTransformsEXT bones = {};
+  bones.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT;
+  bones.boneTransforms_values = palette;
+  bones.boneTransforms_count = count;
+  remixapi_InstanceInfo inst = {};
+  inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+  inst.pNext = &bones;
+  inst.mesh = mesh;
+  inst.transform = identity;
+  inst.doubleSided = doubleSided ? 1 : 0;
+  drawInstance(&inst);
+}
+
+bool drawBatch(const skinned::Batch& batch, bool invisible) {
+  // While a crowd is hidden behind a wall, spread the cost of preparing its
+  // meshes over several frames. No instance is drawn until it is visible.
+  static uint64_t lastPreload = 0;
+  static BatchKey key;
+  static std::vector<remixapi_Transform> palette;
+  key.clear();
+  for (const auto* d : batch.parts) {
+    key.emplace_back(d->meshKey, d->range, d->cull, reinterpret_cast<uintptr_t>(d->matInst),
+                     static_cast<uint32_t>(d->bones.size() / 12));
+  }
+  auto it = s_actorMeshes.find(key);
+  if (it == s_actorMeshes.end()) {
+    // Limit memory in a 32-bit process. Failed and unsupported combinations
+    // are not cached, so a not-yet-loaded range can join a later batch.
+    if (s_actorMeshes.size() >= 512) return false;
+    if (invisible) {
+      if (lastPreload == s_actorFrame || s_actorMeshes.size() >= 256) return false;
+      lastPreload = s_actorFrame;
+    }
+    ActorMesh actor;
+    if (!createActorMesh(key, actor)) return false;
+    it = s_actorMeshes.emplace(key, std::move(actor)).first;
+  }
+  auto& actor = it->second;
+  actor.last = s_actorFrame;
+  if (invisible) return true;
+  palette.resize(batch.bones);
+  size_t offset = 0;
+  for (const auto* d : batch.parts) {
+    std::memcpy(&palette[offset], d->bones.data(), d->bones.size() * sizeof(float));
+    offset += d->bones.size() / 12;
+  }
+  const auto* first = batch.parts.front();
+  const auto* pose = palette.data();
+  if (!actor.bounds.empty()) {
+    const auto tolerance = s_tolerances.find(first->placement);
+    if (tolerance != s_tolerances.end()) {
+      const auto id = reinterpret_cast<uintptr_t>(first->placement);
+      if (actor.history.size() < 128 || actor.history.count(id)) {
+        pose = actor.history[id].select(s_actorFrame, id, actor.bounds, palette, tolerance->second);
+      }
+    }
+  }
+  drawSkin(actor.handle, first->cull == 1, pose, batch.bones);
+  return true;
+}
+
+void submitSkinned(const static_geometry::Frame& world, const camera::Snapshot& snapshot) {
+  const auto& destroyedMeshes = world.destroyedMeshes;
+  static skinned::Frame frame;
+  skinned::takeFrame(frame, destroyedMeshes);
+  if (s_settings.batchSkinned) retireActorMeshes(destroyedMeshes);
   for (int bit = 0; bit < 8; ++bit) {
     s_skinnedPlacements[bit] += frame.channelPlacements[bit];
   }
@@ -2065,39 +2297,39 @@ void submitSkinned(const std::vector<uint64_t>& destroyedMeshes) {
   }
   for (auto& range : frame.newRanges) {
     const GeometryKey key { range.meshKey, range.range, range.cull };
+    if (s_settings.cullHiddenSkinned) skinned::computeBounds(range);
     s_skinnedGeometry[key] = std::move(range);
   }
-  const remixapi_Transform identity = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
-  size_t created = 0;
-  for (const auto& draw : frame.draws) {
+  HiddenPlacements hidden;
+  if (s_settings.cullHiddenSkinned) collectHidden(snapshot, frame.draws, world.instances, hidden);
+  auto single = [&](const skinned::Draw& draw) {
     const SkinnedKey key { draw.meshKey, draw.range, draw.cull, draw.matInst };
     const GeometryKey geometryKey { draw.meshKey, draw.range, draw.cull };
     auto it = s_skinnedMeshes.find(key);
     if (it == s_skinnedMeshes.end()) {
       auto geometry = s_skinnedGeometry.find(geometryKey);
       if (geometry == s_skinnedGeometry.end()) {
-        continue;  // range rejected by the decoder
+        return;  // range rejected by the decoder
       }
       it = s_skinnedMeshes.emplace(key, createSkinnedMesh(geometry->second, draw.matInst)).first;
-      ++created;
     }
     if (!it->second) {
-      continue;
+      return;
     }
     static_assert(sizeof(remixapi_Transform) == 12 * sizeof(float));
-    remixapi_InstanceInfoBoneTransformsEXT bones = {};
-    bones.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT;
-    bones.boneTransforms_values = reinterpret_cast<const remixapi_Transform*>(draw.bones.data());
-    bones.boneTransforms_count = static_cast<uint32_t>(draw.bones.size() / 12);
-    remixapi_InstanceInfo inst = {};
-    inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
-    inst.pNext = &bones;
-    inst.mesh = it->second;
-    inst.transform = identity;
-    inst.doubleSided = draw.cull == 1 ? 1 : 0;  // engine D3DCULL_NONE
-    drawInstance(&inst);
+    drawSkin(it->second, draw.cull == 1, reinterpret_cast<const remixapi_Transform*>(draw.bones.data()),
+             static_cast<uint32_t>(draw.bones.size() / 12));
+  };
+  if (s_settings.batchSkinned) {
+    static skinned::Batcher batcher;
+    batcher.run(frame.draws, hidden, single, drawBatch, s_actorFrame % 4 == 0);
+  } else {
+    for (const auto& draw : frame.draws) {
+      if (hidden.empty() || !hidden.count(draw.placement)) single(draw);
+    }
   }
 }
+
 // ---- Cloth (DX9DynamicSubMeshInstance CPU-vertex path): the vertices change every frame, so each draw becomes a
 // new Remix mesh for this frame; the previous frame's meshes are destroyed first.
 // Clutter (instanced path): the geometry is fixed, so one Remix mesh per (geometry, MaterialInstance, sidedness) is
@@ -2482,11 +2714,14 @@ void drawScatterPlans() {
 // position): drawn while that instance is drawn, so plants follow the level streaming and never show in another level.
 // Ground: ray casts against the static geometry the mod submits (opaque ranges; alpha-tested foliage, blended and
 // decal ranges and hidden far-LOD cells skipped), kept as positions and 32-triangle chunks per mesh.
+constexpr uint32_t kChunkTriangles = 32;
 struct CollisionChunk {
   float lo[3], hi[3];
   uint32_t first, count;  // triangles
 };
 struct CollisionSurface {
+  bool doubleSided = false;
+  std::vector<uint32_t> occluders;   // triangle indices, grouped by chunk
   uint32_t range = 0;
   uint32_t cell = static_geometry::Surface::kNoCell;
   std::vector<float> pos;
@@ -2509,6 +2744,7 @@ void collisionAdd(const static_geometry::Mesh& mesh) {
       continue;
     }
     CollisionSurface cs;
+    cs.doubleSided = s.doubleSided;
     cs.range = s.range;
     cs.cell = s.cell;
     cs.pos.reserve(s.vertices.size() * 3);
@@ -2525,8 +2761,17 @@ void collisionAdd(const static_geometry::Mesh& mesh) {
     }
     h = (h ^ s.indices.size()) * 0x100000001B3ull;
     const uint32_t tris = uint32_t(cs.idx.size() / 3);
-    for (uint32_t first = 0; first < tris; first += 32) {
-      CollisionChunk ch = { { 1e30f, 1e30f, 1e30f }, { -1e30f, -1e30f, -1e30f }, first, std::min(32u, tris - first) };
+    if (s_settings.cullHiddenSkinned) {
+      auto point = [&](uint32_t i) { return &cs.pos[size_t(cs.idx[i]) * 3]; };
+      for (uint32_t i = 0; i < tris; ++i) {
+        if (occlusion::Occluders::largeEnough(point(3 * i), point(3 * i + 1), point(3 * i + 2))) {
+          cs.occluders.push_back(i);
+        }
+      }
+    }
+    for (uint32_t first = 0; first < tris; first += kChunkTriangles) {
+      CollisionChunk ch = { { 1e30f, 1e30f, 1e30f }, { -1e30f, -1e30f, -1e30f }, first,
+                            std::min(kChunkTriangles, tris - first) };
       for (uint32_t t = first; t < first + ch.count; ++t) {
         for (int k = 0; k < 3; ++k) {
           const float* p = &cs.pos[size_t(cs.idx[t * 3 + k]) * 3];
@@ -2610,6 +2855,84 @@ void collectFrameStatic(const std::vector<static_geometry::Instance>& instances)
     const float tr[3] = { fs.m[0][3], fs.m[1][3], fs.m[2][3] };
     s_drawnAnchors.insert(anchorKey(cm->second.content, tr));
     s_frameStatic.push_back(std::move(fs));
+  }
+}
+
+void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::Draw>& draws,
+                   const std::vector<static_geometry::Instance>& instances, HiddenPlacements& hidden) {
+  // Avoid this pass in sparse scenes. Rebuild from this frame's instances, cells
+  // and camera, so neither a camera cut nor a streamed-out mesh leaves stale depth.
+  if (draws.size() < 400 || !snapshot.valid) return;
+  static occlusion::Occluders buffer;
+  if (!buffer.begin(snapshot.view.m, snapshot.projection.m)) return;
+  std::unordered_map<const void*, occlusion::Bounds> placements;
+  for (const auto& draw : draws) {
+    if (!draw.placement) continue;
+    auto& box = placements[draw.placement];
+    if (!box.valid) continue;
+    const auto it = s_skinnedGeometry.find({ draw.meshKey, draw.range, draw.cull });
+    if (it == s_skinnedGeometry.end() || it->second.bounds.empty()) {
+      box.valid = false;
+      continue;
+    }
+    for (const auto& b : it->second.bounds) {
+      if (b.bone >= draw.bones.size() / 12) {
+        box.valid = false;
+        break;
+      }
+      box.include(b.center, b.halfSize, draw.bones.data() + b.bone * 12);
+    }
+  }
+  for (const auto& item : placements) buffer.markActor(item.second);
+  for (const auto& fs : instances) {
+    const auto it = s_collision.find(fs.meshKey);
+    if (it == s_collision.end()) continue;
+    const auto& mesh = it->second;
+    const auto transform = buffer.localToView(toRemixTransform(fs.world).matrix);
+    if (buffer.outside(transform, mesh.lo, mesh.hi)) continue;
+    const auto* key = staticMeshOf(fs.meshKey);
+    for (const auto& surface : mesh.surfaces) {
+      if (surface.occluders.empty()) continue;
+      if (surface.cell != static_geometry::Surface::kNoCell && !fs.cellVisible.empty() &&
+          (surface.cell >= fs.cellVisible.size() || !fs.cellVisible[surface.cell])) continue;
+      const auto state = s_surfaceState.find({ key, surface.range, nullptr });
+      if (state == s_surfaceState.end()) continue;
+      const auto& mat = state->second;
+      if (mat.alphaTest || mat.water || mat.glass || mat.hiddenEffect || mat.blendTinted ||
+          materials::isRenderTargetSurface(key, surface.range)) continue;
+      auto vertex = [&](uint32_t t) { return transform.project(&surface.pos[size_t(surface.idx[t]) * 3]); };
+      const CollisionChunk* last = nullptr;
+      bool skip = false;
+      for (uint32_t tri : surface.occluders) {
+        const auto& chunk = surface.chunks[tri / kChunkTriangles];
+        if (last != &chunk) {
+          last = &chunk;
+          skip = buffer.outside(transform, chunk.lo, chunk.hi);
+        }
+        if (skip) continue;
+        buffer.addTriangle(vertex(tri * 3), vertex(tri * 3 + 1), vertex(tri * 3 + 2), surface.doubleSided);
+      }
+    }
+  }
+
+  // AC1's world coordinates are metres. Scale a small pose tolerance by
+  // depth at a 4K reference resolution, retaining full updates up close.
+  const float focal = std::max(1920.f * snapshot.projection.m[0], 1080.f * snapshot.projection.m[5]);
+  for (const auto& [placement, box] : placements) {
+    if (buffer.covered(box)) {
+      hidden.insert(placement);
+      continue;
+    }
+    if (!s_settings.reuseDistantPoses || !s_settings.batchSkinned || !box.valid || box.lo[0] > box.hi[0]) continue;
+    const auto* view = snapshot.view.m;
+    const float sign = snapshot.projection.m[11];
+    float nearZ = view[14] * sign;
+    for (int i = 0; i < 3; ++i) {
+      const float dz = view[i * 4 + 2] * sign;
+      nearZ += std::min(dz * box.lo[i], dz * box.hi[i]);
+    }
+    if (nearZ >= 16 && nearZ < 200 && focal > 1)
+      s_tolerances.emplace(placement, nearZ * 0.96f / (focal + 1920.f));
   }
 }
 
@@ -3189,7 +3512,7 @@ void submitDynamic() {
             static_assert(sizeof(inst.transform) == sizeof(t.m));
             std::memcpy(&inst.transform, t.m, sizeof(inst.transform));
             inst.doubleSided = draw.doubleSided ? 1 : 0;
-            drawInstance(&inst);
+            drawPlacement(inst);
           }
           clutterInstances += draw.instances.size();
         }
@@ -3247,7 +3570,7 @@ void submitDynamic() {
         inst.mesh = handle;
         std::memcpy(&inst.transform, t.m, sizeof(inst.transform));
         inst.doubleSided = draw.doubleSided ? 1 : 0;
-        drawInstance(&inst);
+        drawPlacement(inst);
       }
       clutterInstances += draw.instances.size();
       continue;
@@ -3455,8 +3778,9 @@ void submitLights() {
   }
 }
 
-void submitStaticGeometry() {
-  static_geometry::Frame frame = static_geometry::takeFrame();
+void submitStaticGeometry(const camera::Snapshot& snapshot) {
+  static static_geometry::Frame frame;
+  static_geometry::takeFrame(frame);
   for (int bit = 0; bit < 8; ++bit) {
     s_worldPlacements[bit] += frame.channelPlacements[bit];
   }
@@ -3470,17 +3794,22 @@ void submitStaticGeometry() {
   for (const auto& mesh : frame.newMeshes) {
     createStaticMesh(mesh);
   }
-  collectFrameStatic(frame.instances);
-  foliageTick();
-  submitSkinned(frame.destroyedMeshes);
+  // The foliage editor alone needs the inverse transforms, plant
+  // anchors and copied cell masks. Occlusion reads the live frame directly.
+  if (pbr::enabled()) {
+    collectFrameStatic(frame.instances);
+    foliageTick();
+  }
+  submitSkinned(frame, snapshot);
   submitDynamic();
+  std::vector<remixapi_MeshHandle> expired;
   for (uint64_t key : frame.destroyedMeshes) {
     forgetMeshMaterials(key);
     collisionRemove(key);
     auto it = s_staticMeshes.find(key);
     if (it != s_staticMeshes.end()) {
       for (const auto& part : it->second) {
-        s_api.DestroyMesh(part.handle);
+        expired.push_back(part.handle);
       }
       s_staticMeshes.erase(it);
     }
@@ -3500,6 +3829,13 @@ void submitStaticGeometry() {
       drawStatic(instance.meshKey, part, transform);
     }
   }
+#if REMIXAPI_VERSION_MAJOR == 1
+  if (!s_placements.finish(s_api.DrawInstance)) {
+    log::line("retained placement call failed, using per-frame draws");
+  }
+#endif
+  // The bridge requires removing placements before releasing their mesh.
+  for (auto handle : expired) s_api.DestroyMesh(handle);
 }
 
 // Measurement aid: F9 cycles Remix's debug view (debug_view_indices.h): shading normal (16, normal maps applied),
@@ -3522,7 +3858,9 @@ void pollDebugViewKey() {
 double s_submitMs = 0.0;  // accumulated for the perf log
 std::atomic<bool> s_frameSubmitted { false };  // this game frame was submitted (reset by endOverlay)
 std::atomic<uint32_t> s_overlayEnds { 0 };      // overlay passes completed (onPresent fallback)
+#if REMIXAPI_VERSION_MAJOR == 0
 bool s_loggedInjectionMarker = false;
+#endif
 
 void submitFrame() {
   LARGE_INTEGER start, end, freq;
@@ -3547,7 +3885,7 @@ void submitFrame() {
   }
 
   if (s_settings.staticMeshes) {
-    submitStaticGeometry();
+    submitStaticGeometry(frame);
   }
   if (s_settings.lights) {
     submitLights();
@@ -3610,6 +3948,92 @@ void REMIXAPI_CALL onPresent() {
 
 } // namespace
 
+#if REMIXAPI_VERSION_MAJOR == 1
+// The standard x86 bridge exports config layers by name, outside the interface table.
+template<typename Fn>
+static Fn remixExport(const char* name) {
+  HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+  FARPROC entry = d3d9 ? GetProcAddress(d3d9, name) : nullptr;
+  Fn fn = nullptr;
+  static_assert(sizeof(entry) == sizeof(fn));
+  std::memcpy(&fn, &entry, sizeof(fn));
+  return fn;
+}
+
+void beginPostProcess(bool loadingScreen) {
+  if (!s_initialized || !s_settings.originalLoadingScreens) return;
+
+  // Only touch the layer at transitions, on the render thread. A temporary override lets
+  // Remix restore its previous setting even if tracing was off before entering the Animus.
+  static bool wasLoading = false;
+  static uint64_t layer = 0;
+  if (loadingScreen == wasLoading) return;
+  wasLoading = loadingScreen;
+
+  static const auto createLayer = remixExport<PFN_remixapi_CreateConfigLayer>("remixapi_CreateConfigLayer");
+  static const auto destroyLayer = remixExport<PFN_remixapi_DestroyConfigLayer>("remixapi_DestroyConfigLayer");
+  if (!createLayer || !destroyLayer) return;
+  if (loadingScreen && !layer) {
+    const remixapi_ConfigLayerValue option = { "rtx.enableRaytracing", "False" };
+    remixapi_ConfigLayerInfoEXT info = {};
+    info.sType = REMIXAPI_STRUCT_TYPE_CONFIG_LAYER_INFO_EXT;
+    info.values_values = &option;
+    info.values_count = 1;
+    info.layerName = "AC1 Animus";
+    info.priority = 100;
+    info.initialStrength = 1.0f;
+    info.initialThreshold = 0.5f;
+    uint64_t handle = 0;
+    const auto result = createLayer(&info, &handle);
+    if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
+      layer = handle;
+    } else {
+      log::line("Animus: could not add loading screen layer (%d)", static_cast<int>(result));
+    }
+  } else if (!loadingScreen && layer) {
+    const auto result = destroyLayer(layer);
+    if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
+      layer = 0;
+    } else {
+      log::line("Animus: could not remove loading screen layer (%d)", static_cast<int>(result));
+    }
+  }
+}
+
+// The standard x86 bridge forwards SetupCamera but does not have the AC1 fork's explicit
+// injection and secondary-view switches. Leave the offscreen views and post-process chain
+// alone. Submit the scene at the start of the Animus band or the HUD instead.
+void onViewSetup(bool) {}
+
+void markInjection(bool) {
+  // A texture in this cache holds a device reference. Acquire ours only while drawing.
+  if (s_textures.empty() || !s_textures.begin()->first) {
+    return;
+  }
+  IDirect3DDevice9* device = nullptr;
+  if (FAILED(s_textures.begin()->first->GetDevice(&device)) || !device) {
+    return;
+  }
+  IDirect3DStateBlock9* saved = nullptr;
+  if (SUCCEEDED(device->CreateStateBlock(D3DSBT_ALL, &saved)) && saved) {
+    // With preTransformedVerticesIsUI enabled, Remix injects before this screen-space
+    // triangle. It is fully clipped. The next draw still belongs to the game.
+    struct Vertex { float x, y, z, rhw; DWORD color; };
+    static constexpr Vertex marker[] = { { -8, -8, 0, 1, 0 }, { -7, -8, 0, 1, 0 }, { -8, -7, 0, 1, 0 } };
+    device->SetVertexShader(nullptr);
+    device->SetPixelShader(nullptr);
+    device->SetTexture(0, nullptr);
+    device->SetStreamSourceFreq(0, 1);
+    device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, marker, sizeof(Vertex));
+    saved->Apply();
+    saved->Release();
+  }
+  device->Release();
+}
+#else
 // Game post-process (colour-grading LUT) over the ray-traced image, toggled with I (hud.cpp kPostProcessChain).
 bool s_gamePostProcess = true;
 
@@ -3622,7 +4046,7 @@ void markInjection(bool skipDraw) {
   }
 }
 
-void beginPostProcess() {
+void beginPostProcess(bool /*loadingScreen*/) {
   static bool s_wasDown = false;
   const bool down = (GetAsyncKeyState('I') & 0x8000) != 0;
   if (down && !s_wasDown) {
@@ -3646,6 +4070,7 @@ void onViewSetup(bool secondaryView) {
   }
   s_api.RasterizeOffscreenDraws(secondaryView);
 }
+#endif
 
 void beginRenderTargetDraw() {
   // Only when the target's producer view ran this frame: in the Animus lab (no menu) the band surface is still drawn
@@ -3692,6 +4117,14 @@ void ensureInitialized() {
     s_failed = true;
     return;
   }
+#if REMIXAPI_VERSION_MAJOR == 1
+  if (!s_api.SetupCamera || !s_api.SetConfigVariable) {
+    log::line("The x86 bridge must provide SetupCamera and SetConfigVariable");
+    s_failed = true;
+    return;
+  }
+  s_api.SetConfigVariable("rtx.preTransformedVerticesIsUI", "True");
+#endif
   const remixapi_ErrorCode callbacks = remixapi::bridge_setRemixApiCallbacks(nullptr, nullptr, &onPresent);
   log::line("bridge_setRemixApiCallbacks -> %d", callbacks);
   if (callbacks != REMIXAPI_ERROR_CODE_SUCCESS) {
@@ -3700,6 +4133,19 @@ void ensureInitialized() {
   }
   if (s_settings.staticMeshes) {
     createStaticMaterial();
+    if (s_settings.batchSkinned) {
+      log::line("skinned batches enabled, distant pose reuse %s",
+                s_settings.reuseDistantPoses && s_settings.cullHiddenSkinned ? "enabled" : "disabled");
+    }
+#if REMIXAPI_VERSION_MAJOR == 1
+    const bool retained = s_settings.retainedPlacements && s_placements.attach(
+      remixExport<PFN_remixapi_CreateRetainedInstances>("remixapi_CreateRetainedInstances"),
+      remixExport<PFN_remixapi_DestroyRetainedInstances>("remixapi_DestroyRetainedInstances"),
+      remixExport<PFN_remixapi_DrawRetainedInstances>("remixapi_DrawRetainedInstances"));
+    if (s_settings.retainedPlacements) {
+      log::line("retained opaque placements: %s", retained ? "enabled" : "unavailable");
+    }
+#endif
   }
   s_initialized = true;
 }

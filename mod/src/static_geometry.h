@@ -63,8 +63,8 @@ struct Frame {
 // Hooks DX9StaticMeshInstance::Submit and the DX9StaticMesh destructor.
 bool install();
 
-// Returns and clears everything recorded since the previous call. Render thread only.
-Frame takeFrame();
+// Exchange the retired frame for all geometry captured since the last call. Render thread only.
+void takeFrame(Frame& out);
 
 // Engine state of one draw entry (entry +0 MaterialInstance, +0xB range/winding bit, +0xC depth flags):
 // 0 not drawn, 1 D3DCULL_NONE, 2 D3DCULL_CW, 3 D3DCULL_CCW, 4 drawn without depth write.

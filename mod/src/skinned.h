@@ -13,6 +13,11 @@ struct Vertex {
   float weights[4];               // BLENDWEIGHT normalised by their sum, as the vertex shader does
 };
 
+struct BoneBounds {
+  float center[3], halfSize[3];
+  uint32_t bone;
+};
+
 // One list-0 primitive range of a skinned DX9StaticMesh, decoded once.
 struct RangeMesh {
   uint64_t meshKey = 0;           // static_geometry::trackMesh key of the DX9StaticMesh
@@ -21,11 +26,15 @@ struct RangeMesh {
   bool doubleSided = false;
   std::vector<Vertex> vertices;
   std::vector<uint32_t> indices;
+  std::vector<BoneBounds> bounds;   // computed once, only when occlusion culling is enabled
 };
+
+void computeBounds(RangeMesh& mesh);
 
 // A skinned range drawn in this frame's colour pass, with the engine's final bone matrices (row-vector, as
 // uploaded to c120+).
 struct Draw {
+  const void* placement = nullptr;  // group ranges from the same object for the current frame only
   uint64_t meshKey = 0;
   uint32_t range = 0;
   // The entry's MaterialInstance: characters sharing a mesh draw the same range with different MaterialInstances
@@ -44,7 +53,8 @@ struct Frame {
 // Hooks the bone-palette builder FUN_00AE11A0.
 bool install();
 
-Frame takeFrame();
+// Exchange the retired frame for all draws captured since the last call.
+void takeFrame(Frame& out, const std::vector<uint64_t>& destroyed);
 
 // True if a skinned palette was ever built for this render object (the Submit `placement`, = render item +0).
 bool isSkinnedPlacement(const void* placement);

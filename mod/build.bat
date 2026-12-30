@@ -7,8 +7,8 @@ set VSWHERE="%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 for /f "usebackq tokens=*" %%i in (`%VSWHERE% -latest -products * -property installationPath`) do set VSPATH=%%i
 call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x86 >nul || exit /b 1
 
-set REMIX_INC=%ROOT%..\..\dxvk-remix\public\include
-set MINHOOK=%ROOT%..\..\Vibe-Reverse-Engineering\rtx_remix_tools\dx\remix-comp-proxy\deps\minhook
+if not defined REMIX_INC set "REMIX_INC=%ROOT%..\..\dxvk-remix\public\include"
+if not defined MINHOOK set "MINHOOK=%ROOT%..\..\Vibe-Reverse-Engineering\rtx_remix_tools\dx\remix-comp-proxy\deps\minhook"
 set OUT=%ROOT%build
 if not exist "%OUT%\minhook" mkdir "%OUT%\minhook"
 
