@@ -7,6 +7,7 @@
 
 #include <d3d9.h>
 
+#include <algorithm>
 #include <mutex>
 #include <set>
 #include <tuple>
@@ -222,6 +223,7 @@ void __fastcall paletteHook(void* entry, void* /*edx*/, void* ctx, void* placeme
     }
   }
   Draw draw;
+  draw.placement = placement;
   draw.meshKey = meshKey;
   draw.range = range;
   draw.matInst = matInst;
@@ -240,6 +242,37 @@ void __fastcall paletteHook(void* entry, void* /*edx*/, void* ctx, void* placeme
 }
 
 } // namespace
+
+// Every vertex has nonnegative, normalised blend weights. The box enclosing the
+// transformed bounds of all influencing bones also encloses every blended vertex.
+void computeBounds(RangeMesh& mesh) {
+  struct Extent {
+    float lo[3] = { 1e30f, 1e30f, 1e30f };
+    float hi[3] = { -1e30f, -1e30f, -1e30f };
+  };
+  Extent slots[256];  // BLENDINDICES are four bytes
+  for (const auto& v : mesh.vertices) {
+    for (int i = 0; i < 4; ++i) {
+      if (v.weights[i] <= 0) continue;
+      auto& slot = slots[v.bones[i]];
+      for (int c = 0; c < 3; ++c) {
+        slot.lo[c] = std::min(slot.lo[c], v.position[c]);
+        slot.hi[c] = std::max(slot.hi[c], v.position[c]);
+      }
+    }
+  }
+  for (uint32_t bone = 0; bone < 256; ++bone) {
+    const auto& slot = slots[bone];
+    if (slot.lo[0] > slot.hi[0]) continue;
+    BoneBounds bounds;
+    bounds.bone = bone;
+    for (int c = 0; c < 3; ++c) {
+      bounds.center[c] = (slot.lo[c] + slot.hi[c]) * 0.5f;
+      bounds.halfSize[c] = (slot.hi[c] - slot.lo[c]) * 0.5f;
+    }
+    mesh.bounds.push_back(bounds);
+  }
+}
 
 bool install() {
   return hook::install("SkinnedMesh_BuildPalette", game::kSkinnedPalette, game::kSkinnedPalettePrologue,

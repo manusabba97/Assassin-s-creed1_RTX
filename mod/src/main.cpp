@@ -58,6 +58,7 @@ void exportHud(const std::wstring& iniPath) {
 
 ac1rtx::remix::Settings readSettings(const std::wstring& iniPath) {
   ac1rtx::remix::Settings s;
+  s.cullHiddenSkinned = GetPrivateProfileIntW(L"Visibility", L"CullHiddenSkinned", 0, iniPath.c_str()) != 0;
   s.staticMeshes = GetPrivateProfileIntW(L"Geometry", L"StaticMeshes", 1, iniPath.c_str()) != 0;
   s.lights = GetPrivateProfileIntW(L"Lights", L"Enable", 1, iniPath.c_str()) != 0;
   wchar_t value[64] = {};

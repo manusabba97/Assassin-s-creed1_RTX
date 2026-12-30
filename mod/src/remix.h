@@ -4,6 +4,7 @@ namespace ac1rtx::remix {
 
 struct Settings {
   bool staticMeshes = false;   // submit DX9StaticMesh geometry through the API
+  bool cullHiddenSkinned = false;
   bool lights = false;         // engine lights -> Remix lights, engine sun -> Numos sun angles
   // Calibration, not engine data: the engine has no light size, and its colours light gamma-space albedo.
   float lightSphereRadius = 0.1f;  // metres, radius of the Remix sphere light for omni/spot lights

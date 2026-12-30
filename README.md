@@ -64,6 +64,21 @@ mod\build.bat
 Su questo bridge la mod usa un triangolo fuori schermo per far partire Remix prima dell'interfaccia.
 Il tasto I per la LUT e le funzioni specifiche del fork `ac1-rtx` richiedono il runtime originale.
 
+### Ridurre il lavoro sui personaggi nascosti
+
+L'opzione sperimentale `CullHiddenSkinned=1` in `[Visibility]` evita di inviare a Remix i personaggi
+distanti che risultano interamente coperti da superfici statiche opache. La mod considera insieme le parti
+dello stesso oggetto e ricontrolla la copertura ad ogni fotogramma. Mantiene i personaggi vicini, quelli
+che escono dall'inquadratura e quelli di cui non conosce tutti i limiti.
+
+L'opzione è disattivata di default. Anche un personaggio nascosto può proiettare un'ombra o apparire in
+un riflesso. Per confrontare le due modalità, cambiare solo questa voce, riavviare il gioco e confrontare
+`instances` e `frame` in `AC1RTX.log` con la stessa inquadratura nella biblioteca di Masyaf dopo il caricamento.
+In una scena poco affollata la mod salta il controllo.
+
+Il test geometrico è indipendente dal gioco. Si può compilare dalla radice con
+`cl /nologo /EHsc /std:c++17 tools\test_occlusion.cpp` ed eseguire con `test_occlusion.exe`.
+
 ## Tasti in gioco
 
 | Tasto | Funzione |

@@ -5,6 +5,7 @@
 #include "lights.h"
 #include "log.h"
 #include "materials.h"
+#include "occlusion.h"
 #include "pbr.h"
 #include "pbr_edit.h"
 #include "skinned.h"
@@ -2078,7 +2079,13 @@ remixapi_MeshHandle createSkinnedMesh(const skinned::RangeMesh& range, const voi
   return handle;
 }
 
-void submitSkinned(const std::vector<uint64_t>& destroyedMeshes) {
+// The per-frame set includes only complete placements from this camera.
+// A missing range or bone palette makes its whole placement ineligible.
+using HiddenPlacements = std::unordered_set<const void*>;
+void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::Draw>& draws,
+                   HiddenPlacements& hidden);
+
+void submitSkinned(const std::vector<uint64_t>& destroyedMeshes, const camera::Snapshot& snapshot) {
   skinned::Frame frame = skinned::takeFrame();
   for (int bit = 0; bit < 8; ++bit) {
     s_skinnedPlacements[bit] += frame.channelPlacements[bit];
@@ -2098,11 +2105,15 @@ void submitSkinned(const std::vector<uint64_t>& destroyedMeshes) {
   }
   for (auto& range : frame.newRanges) {
     const GeometryKey key { range.meshKey, range.range, range.cull };
+    if (s_settings.cullHiddenSkinned) skinned::computeBounds(range);
     s_skinnedGeometry[key] = std::move(range);
   }
+  HiddenPlacements hidden;
+  if (s_settings.cullHiddenSkinned) collectHidden(snapshot, frame.draws, hidden);
   const remixapi_Transform identity = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
   size_t created = 0;
   for (const auto& draw : frame.draws) {
+    if (!hidden.empty() && hidden.count(draw.placement)) continue;
     const SkinnedKey key { draw.meshKey, draw.range, draw.cull, draw.matInst };
     const GeometryKey geometryKey { draw.meshKey, draw.range, draw.cull };
     auto it = s_skinnedMeshes.find(key);
@@ -2515,11 +2526,14 @@ void drawScatterPlans() {
 // position): drawn while that instance is drawn, so plants follow the level streaming and never show in another level.
 // Ground: ray casts against the static geometry the mod submits (opaque ranges; alpha-tested foliage, blended and
 // decal ranges and hidden far-LOD cells skipped), kept as positions and 32-triangle chunks per mesh.
+constexpr uint32_t kChunkTriangles = 32;
 struct CollisionChunk {
   float lo[3], hi[3];
   uint32_t first, count;  // triangles
 };
 struct CollisionSurface {
+  bool doubleSided = false;
+  std::vector<uint32_t> occluders;   // triangle indices, grouped by chunk
   uint32_t range = 0;
   uint32_t cell = static_geometry::Surface::kNoCell;
   std::vector<float> pos;
@@ -2542,6 +2556,7 @@ void collisionAdd(const static_geometry::Mesh& mesh) {
       continue;
     }
     CollisionSurface cs;
+    cs.doubleSided = s.doubleSided;
     cs.range = s.range;
     cs.cell = s.cell;
     cs.pos.reserve(s.vertices.size() * 3);
@@ -2558,8 +2573,17 @@ void collisionAdd(const static_geometry::Mesh& mesh) {
     }
     h = (h ^ s.indices.size()) * 0x100000001B3ull;
     const uint32_t tris = uint32_t(cs.idx.size() / 3);
-    for (uint32_t first = 0; first < tris; first += 32) {
-      CollisionChunk ch = { { 1e30f, 1e30f, 1e30f }, { -1e30f, -1e30f, -1e30f }, first, std::min(32u, tris - first) };
+    if (s_settings.cullHiddenSkinned) {
+      auto point = [&](uint32_t i) { return &cs.pos[size_t(cs.idx[i]) * 3]; };
+      for (uint32_t i = 0; i < tris; ++i) {
+        if (occlusion::Occluders::largeEnough(point(3 * i), point(3 * i + 1), point(3 * i + 2))) {
+          cs.occluders.push_back(i);
+        }
+      }
+    }
+    for (uint32_t first = 0; first < tris; first += kChunkTriangles) {
+      CollisionChunk ch = { { 1e30f, 1e30f, 1e30f }, { -1e30f, -1e30f, -1e30f }, first,
+                            std::min(kChunkTriangles, tris - first) };
       for (uint32_t t = first; t < first + ch.count; ++t) {
         for (int k = 0; k < 3; ++k) {
           const float* p = &cs.pos[size_t(cs.idx[t * 3 + k]) * 3];
@@ -2643,6 +2667,67 @@ void collectFrameStatic(const std::vector<static_geometry::Instance>& instances)
     const float tr[3] = { fs.m[0][3], fs.m[1][3], fs.m[2][3] };
     s_drawnAnchors.insert(anchorKey(cm->second.content, tr));
     s_frameStatic.push_back(std::move(fs));
+  }
+}
+
+void collectHidden(const camera::Snapshot& snapshot, const std::vector<skinned::Draw>& draws,
+                   HiddenPlacements& hidden) {
+  // Avoid this pass in sparse scenes. Rebuild from this frame's instances, cells
+  // and camera, so neither a camera cut nor a streamed-out mesh leaves stale depth.
+  if (draws.size() < 400 || !snapshot.valid) return;
+  static occlusion::Occluders buffer;
+  if (!buffer.begin(snapshot.view.m, snapshot.projection.m)) return;
+  for (const auto& fs : s_frameStatic) {
+    const auto it = s_collision.find(fs.meshKey);
+    if (it == s_collision.end()) continue;
+    const auto& mesh = it->second;
+    const auto transform = buffer.localToView(fs.m);
+    if (buffer.outside(transform, mesh.lo, mesh.hi)) continue;
+    const auto* key = staticMeshOf(fs.meshKey);
+    for (const auto& surface : mesh.surfaces) {
+      if (surface.occluders.empty()) continue;
+      if (surface.cell != static_geometry::Surface::kNoCell && !fs.cells.empty() &&
+          (surface.cell >= fs.cells.size() || !fs.cells[surface.cell])) continue;
+      const auto state = s_surfaceState.find({ key, surface.range, nullptr });
+      if (state == s_surfaceState.end()) continue;
+      const auto& mat = state->second;
+      if (mat.alphaTest || mat.water || mat.glass || mat.hiddenEffect || mat.blendTinted ||
+          materials::isRenderTargetSurface(key, surface.range)) continue;
+      auto vertex = [&](uint32_t t) { return transform.project(&surface.pos[size_t(surface.idx[t]) * 3]); };
+      const CollisionChunk* last = nullptr;
+      bool skip = false;
+      for (uint32_t tri : surface.occluders) {
+        const auto& chunk = surface.chunks[tri / kChunkTriangles];
+        if (last != &chunk) {
+          last = &chunk;
+          skip = buffer.outside(transform, chunk.lo, chunk.hi);
+        }
+        if (skip) continue;
+        buffer.addTriangle(vertex(tri * 3), vertex(tri * 3 + 1), vertex(tri * 3 + 2), surface.doubleSided);
+      }
+    }
+  }
+
+  std::unordered_map<const void*, occlusion::Bounds> placements;
+  for (const auto& draw : draws) {
+    if (!draw.placement) continue;
+    auto& box = placements[draw.placement];
+    if (!box.valid) continue;
+    const auto it = s_skinnedGeometry.find({ draw.meshKey, draw.range, draw.cull });
+    if (it == s_skinnedGeometry.end() || it->second.bounds.empty()) {
+      box.valid = false;
+      continue;
+    }
+    for (const auto& b : it->second.bounds) {
+      if (b.bone >= draw.bones.size() / 12) {
+        box.valid = false;
+        break;
+      }
+      box.include(b.center, b.halfSize, draw.bones.data() + b.bone * 12);
+    }
+  }
+  for (const auto& item : placements) {
+    if (buffer.covered(item.second)) hidden.insert(item.first);
   }
 }
 
@@ -3488,7 +3573,7 @@ void submitLights() {
   }
 }
 
-void submitStaticGeometry() {
+void submitStaticGeometry(const camera::Snapshot& snapshot) {
   static_geometry::Frame frame = static_geometry::takeFrame();
   for (int bit = 0; bit < 8; ++bit) {
     s_worldPlacements[bit] += frame.channelPlacements[bit];
@@ -3505,7 +3590,7 @@ void submitStaticGeometry() {
   }
   collectFrameStatic(frame.instances);
   foliageTick();
-  submitSkinned(frame.destroyedMeshes);
+  submitSkinned(frame.destroyedMeshes, snapshot);
   submitDynamic();
   for (uint64_t key : frame.destroyedMeshes) {
     forgetMeshMaterials(key);
@@ -3582,7 +3667,7 @@ void submitFrame() {
   }
 
   if (s_settings.staticMeshes) {
-    submitStaticGeometry();
+    submitStaticGeometry(frame);
   }
   if (s_settings.lights) {
     submitLights();
